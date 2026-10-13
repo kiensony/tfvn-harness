@@ -192,6 +192,11 @@ export const verifiedHandoffSchema = z
         code: "custom",
         message: "Changed paths require a contribution commit",
       });
+    if (!handoff.changedPaths.length && handoff.contributionCommit)
+      ctx.addIssue({
+        code: "custom",
+        message: "No-op handoffs cannot contribute a commit",
+      });
   });
 export type VerifiedHandoff = z.infer<typeof verifiedHandoffSchema>;
 export const delegationTaskStatusSchema = z.enum([

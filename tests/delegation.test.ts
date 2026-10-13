@@ -539,3 +539,38 @@ test("legacy task graph rows remain explicitly unknown even with old revisions a
     journal.close();
   }
 });
+
+test("no-op handoffs cannot publish a contribution commit as accepted revision", () => {
+  const journal = new Journal(":memory:");
+  const session = journal.createSession("/repository");
+  const store = new DelegationTaskStore(journal, session.id, "run-one");
+  try {
+    assert.throws(
+      () =>
+        store.save({
+          ...record(),
+          status: "accepted",
+          handoff: {
+            taskId: "one",
+            department: "dev",
+            dependencies: [],
+            report: {
+              outcome: "completed",
+              summary: "No change needed",
+              blockers: [],
+            },
+            inputRevision: "input",
+            contributionCommit: "unrelated-commit",
+            changedPaths: [],
+            evidence: ["artifact:verified"],
+            usage,
+          },
+        }),
+      /no.op|no changed paths/i,
+    );
+    assert.equal(store.list().length, 0);
+    assert.equal(journal.events(session.id).length, 0);
+  } finally {
+    journal.close();
+  }
+});
