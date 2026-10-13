@@ -221,6 +221,8 @@ const qaPlanSchema = z
   .strict();
 
 interface RunState {
+  /** Absent in released checkpoints, which must retain legacy execution. */
+  executionVersion?: 1 | 2;
   id: string;
   request: string;
   configDigest: string;
@@ -249,6 +251,8 @@ interface RunState {
   result?: TaskResult;
 }
 export interface ControllerOptions {
+  /** Cloud workers explicitly retain the legacy engine for this release. */
+  executionVersion?: 1 | 2;
   repository: string;
   stateRoot: string;
   journal: Journal;
@@ -328,6 +332,7 @@ export class Controller {
     }
     if (!opts.resume || !state || superseded) {
       state = {
+        executionVersion: o.executionVersion ?? 2,
         id: randomUUID(),
         request,
         configDigest: digest(o.config),

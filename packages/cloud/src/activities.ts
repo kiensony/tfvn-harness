@@ -109,6 +109,7 @@ export function createActivities(
         journal = new Journal(join(state, "sessions.sqlite"));
         const session = journal.createSession(repo, runId);
         const controller = new Controller({
+          executionVersion: 1,
           repository: repo,
           stateRoot: state,
           journal,

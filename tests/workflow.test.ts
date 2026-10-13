@@ -195,6 +195,8 @@ async function fixture(
     },
   });
   const controller = new Controller({
+    // Freeze the released workflow; delegation has its own acceptance suite.
+    executionVersion: 1,
     repository: root,
     stateRoot: state,
     journal,
