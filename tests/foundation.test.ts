@@ -143,6 +143,7 @@ test("delivery fails closed for missing, stale, and failed evidence", () => {
     profile: "checks1",
     environment: "node24",
     toolVersion: "1",
+    baseline: "baseline1",
   };
   const check = {
     schemaVersion: 1 as const,

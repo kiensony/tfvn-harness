@@ -139,3 +139,98 @@ test("new local runs record the delegation version and explicit legacy runs rema
     }
   }
 });
+
+test("unversioned interrupted writers retain legacy prompts and do not repeat completed tool effects", async () => {
+  const { delegationFixture } = await import("./helpers/delegation-fixture.js");
+  let interrupted = false;
+  let implementationCalls = 0;
+  const prompts: string[] = [];
+  const adapter = {
+    capabilities: () => ({
+      streaming: true,
+      tools: true,
+      images: false,
+      structuredOutput: false,
+    }),
+    estimateUsage: () => ({ inputTokens: 1, outputTokens: 1, cost: 0.001 }),
+    async *stream(req: ModelRequest): AsyncGenerator<ModelEvent> {
+      if (req.system.includes("ROUTING CONTRACT")) {
+        yield {
+          type: "text",
+          delta: JSON.stringify({
+            schemaVersion: 1,
+            owner: "assistant",
+            collaborators: ["dev", "test", "review"],
+            workflow: "small",
+            outcome: "Correct sum",
+            scope: "write",
+            risks: [],
+            placement: "local",
+            clarifications: [],
+            artifacts: [],
+          }),
+        };
+      } else if (req.system.includes("ASSESSMENT CONTRACT")) {
+        yield {
+          type: "text",
+          delta: JSON.stringify({
+            verdict: "approved",
+            findings: [],
+            summary: "Verified the sum.",
+          }),
+        };
+      } else if (req.system.includes("You are @dev")) {
+        prompts.push(req.messages[0]!.content);
+        if (req.messages.at(-1)!.role !== "tool") {
+          implementationCalls++;
+          yield {
+            type: "tool_call",
+            call: {
+              id: "legacy-fix",
+              name: "write",
+              arguments: {
+                path: "sum.cjs",
+                content: "module.exports = (a,b) => a+b;\n",
+              },
+            },
+          };
+        } else if (!interrupted) {
+          interrupted = true;
+          throw new Error("Interrupted legacy inference");
+        } else
+          yield {
+            type: "text",
+            delta: "Legacy unstructured implementation response.",
+          };
+      } else yield { type: "text", delta: "Developer tests are present." };
+      yield {
+        type: "usage",
+        usage: { inputTokens: 1, outputTokens: 1, cost: 0.001 },
+      };
+      yield { type: "finish", reason: "stop" };
+    },
+  };
+  const { journal, session, controller } = await delegationFixture(adapter);
+  try {
+    controller.options.executionVersion = 1;
+    const blocked = await controller.execute(session.id, "Fix sum");
+    assert.equal(blocked.status, "blocked");
+    assert.match(blocked.summary, /Interrupted legacy inference/);
+    const state = journal.checkpoint<any>(session.id, "activeRun");
+    delete state.executionVersion;
+    journal.saveCheckpoint(session.id, "activeRun", state);
+    const taskKey = `agent:${state.id}:impl-implementation`;
+    const previous = journal.checkpoint<any>(session.id, taskKey);
+    controller.options.executionVersion = 2;
+    const result = await controller.execute(session.id, "", { resume: true });
+    assert.equal(result.status, "completed", result.summary);
+    assert.equal(implementationCalls, 1);
+    assert.equal(new Set(prompts).size, 1);
+    assert.equal(
+      journal.checkpoint<any>(session.id, taskKey).taskDigest,
+      previous.taskDigest,
+    );
+  } finally {
+    journal.close();
+  }
+});
