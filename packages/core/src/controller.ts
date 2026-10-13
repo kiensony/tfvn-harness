@@ -36,6 +36,21 @@ import {
 import { safePath } from "./paths.js";
 import { type ExtensionRegistry } from "./extensions.js";
 
+import {
+  DelegationTaskStore,
+  delegationPlanSchema,
+  validateDelegationPlan,
+  workerReportSchema,
+  type DelegationInput,
+  type DelegationPlan,
+} from "./delegation.js";
+import {
+  executeDelegation,
+  integrateDelegation,
+  repairOwners,
+  workerContract,
+} from "./delegation-workflow.js";
+
 interface GraphNode {
   id: string;
   dependencies: string[];
@@ -228,7 +243,7 @@ interface RunState {
   configDigest: string;
   context: string;
   route?: RouteDecision;
-  plan?: Plan;
+  plan?: Plan | DelegationPlan;
   qaPlan?: z.infer<typeof qaPlanSchema>;
   snapshot?: Snapshot;
   workspace?: Workspace;
@@ -401,6 +416,8 @@ export class Controller {
       workspace = inspectRoot,
       extra = "",
       readOnly = true,
+      delegated?: { input: DelegationInput; dependencies: string[] },
+      taskSignal = signal,
     ): Promise<AgentOutput> => {
       await readSteering();
       const role = o.config.departments[department];
@@ -446,7 +463,7 @@ export class Controller {
         sessionId,
         department,
         request: prompt,
-        dependencies: [],
+        dependencies: delegated?.dependencies ?? [],
         snapshot: s.snapshot?.id ?? "repository-readonly",
         requirements: digest(s.plan?.criteria ?? request),
         permissions: o.grants,
@@ -491,12 +508,12 @@ export class Controller {
         department,
         taskId: id,
         workspace,
-        dependencies: [],
+        dependencies: delegated?.dependencies ?? [],
         requirements: task.requirements,
       });
       const result = await runtime.run(task, scoped, {
-        signal,
-        context: s.context,
+        signal: taskSignal,
+        context: delegated?.input.context ?? s.context,
         steering: readSteering,
       });
       await readSteering();
@@ -780,7 +797,56 @@ export class Controller {
           save();
         }
         if (!s.plan) {
-          if (s.route.workflow === "small")
+          if (s.executionVersion === 2) {
+            if (s.route.workflow === "small") {
+              const selected = o.config.departments[dispatchResult.owner];
+              const department =
+                selected?.scope === "write" &&
+                selected.capabilities.includes("edit")
+                  ? dispatchResult.owner
+                  : "dev";
+              s.plan = validateDelegationPlan(
+                {
+                  criteria: [{ id: "AC1", text: request }],
+                  tasks: [
+                    {
+                      id: "implementation",
+                      department,
+                      dependencies: [],
+                      instructions: request,
+                      criteria: ["AC1"],
+                      deliverables: [
+                        "Implement the requested change and relevant regression tests",
+                      ],
+                      verification: o.config.project.checks.map((c) => c.name),
+                      allowedPaths: ["."],
+                    },
+                  ],
+                },
+                o.config.departments,
+              );
+            } else {
+              const planned = await structured(
+                "plan",
+                "planner",
+                "plan",
+                request,
+                inspectRoot,
+                `Return ONLY JSON matching ${JSON.stringify(z.toJSONSchema(delegationPlanSchema, { io: "input" }))}. Declare literal allowedPaths, criterion IDs, deliverables and verification. Overlapping edits require ancestor dependencies. Writable departments: ${Object.values(
+                  o.config.departments,
+                )
+                  .filter(
+                    (d) =>
+                      d.scope === "write" && d.capabilities.includes("edit"),
+                  )
+                  .map((d) => d.id)
+                  .join(", ")}.`,
+                (text) =>
+                  validateDelegationPlan(parseJson(text), o.config.departments),
+              );
+              s.plan = planned.value;
+            }
+          } else if (s.route.workflow === "small")
             s.plan = {
               criteria: [{ id: "AC1", text: request }],
               tasks: [
@@ -836,9 +902,94 @@ export class Controller {
         for (; s.round < 3; s.round++) {
           await readSteering();
           const round = s.round;
-          if (round === 0 && !s.workspace) {
+          if (round === 0 && !s.workspace && s.executionVersion === 2) {
+            const selected = o.config.departments[s.route.owner];
+            const integrator =
+              selected?.scope === "write" &&
+              selected.capabilities.includes("edit")
+                ? s.route.owner
+                : "dev";
+            const store = new DelegationTaskStore(
+              j,
+              sessionId,
+              s.id,
+              o.onEvent,
+            );
+            const integrated = await executeDelegation({
+              journal: j,
+              sessionId,
+              runId: s.id,
+              request,
+              plan: s.plan as DelegationPlan,
+              design: JSON.stringify(
+                Object.fromEntries(
+                  Object.entries(s.handoffs).filter(([id]) =>
+                    id.startsWith("design-"),
+                  ),
+                ),
+              ),
+              store,
+              workspaces,
+              snapshot: s.snapshot,
+              concurrency: Math.min(
+                o.config.limits.modifyingPerRepo,
+                o.config.limits.workers,
+                o.config.limits.implementationWorkers,
+              ),
+              signal,
+              parse: parseJson,
+              perform: (department, id, input, workspace, dependencies) =>
+                perform(
+                  department,
+                  id,
+                  input.prompt,
+                  workspace,
+                  input.extra,
+                  false,
+                  { input, dependencies },
+                ),
+              integrate: (commits, label) =>
+                integrateDelegation({
+                  journal: j,
+                  sessionId,
+                  runId: s.id,
+                  service: workspaces,
+                  snapshot: s.snapshot!,
+                  commits,
+                  label,
+                  signal,
+                  resolve: async (
+                    workspace,
+                    conflicts,
+                    id,
+                    integrationSignal,
+                  ) => {
+                    const output = await perform(
+                      integrator,
+                      `integration-repair-${id}`,
+                      `Resolve integration conflicts while preserving both contributions. Request: ${request}\nConflicts: ${JSON.stringify(conflicts)}`,
+                      workspace.path,
+                      workerContract,
+                      false,
+                      undefined,
+                      integrationSignal,
+                    );
+                    const report = workerReportSchema.parse(
+                      parseJson(output.text),
+                    );
+                    if (report.outcome !== "completed")
+                      throw new Error(
+                        `Integration repair ${report.outcome}: ${report.summary}`,
+                      );
+                  },
+                }),
+            });
+            s.workspace = integrated.workspace;
+            s.revision = integrated.revision;
+            save();
+          } else if (round === 0 && !s.workspace) {
             try {
-              const ordered = validateGraph(s.plan.tasks);
+              const ordered = validateGraph((s.plan as Plan).tasks);
               const commits = new Map<string, string>();
               await runGraph(
                 ordered,
@@ -937,10 +1088,6 @@ export class Controller {
                   `Integration conflict: ${error.conflicts.join(", ")}`,
                 ],
               });
-              if (round === 2)
-                throw new Error(
-                  `Repair limit reached. Human decision required: Integration conflict: ${error.conflicts.join(", ")}`,
-                );
               continue;
             }
           } else if (round > 0) {
@@ -951,18 +1098,39 @@ export class Controller {
                 `Two unsuccessful attempts. Revise the approach.\n${request}\nFailures: ${JSON.stringify({ checks: s.checks, reviews: s.reviews })}`,
                 s.workspace!.path,
               );
-            const owners = [
-              ...new Set(s.plan!.tasks.map((task) => task.department)),
-            ];
-            for (const department of owners)
-              await perform(
+            const selected = o.config.departments[s.route.owner];
+            const integrator =
+              selected?.scope === "write" &&
+              selected.capabilities.includes("edit")
+                ? s.route.owner
+                : "dev";
+            const owners =
+              s.executionVersion === 2
+                ? repairOwners(
+                    new DelegationTaskStore(j, sessionId, s.id).list(),
+                    s.reviews,
+                    s.checks.some((c) => c.status !== "passed") ||
+                      !!s.conflicts?.length,
+                    integrator,
+                  )
+                : [...new Set(s.plan!.tasks.map((task) => task.department))];
+            for (const department of owners) {
+              const output = await perform(
                 department,
                 `repair-${round}-${department}`,
                 `Repair the blocking findings without deleting independent acceptance checks.\n${request}\n${JSON.stringify({ checks: s.checks, reviews: s.reviews, conflicts: s.conflicts ?? [], approach: s.handoffs.escalation })}`,
                 s.workspace!.path,
-                "",
+                s.executionVersion === 2 ? workerContract : "",
                 false,
               );
+              if (s.executionVersion === 2) {
+                const report = workerReportSchema.parse(parseJson(output.text));
+                if (report.outcome !== "completed")
+                  throw new Error(
+                    `Repair ${report.outcome}: ${report.summary}`,
+                  );
+              }
+            }
           }
           await perform(
             "test",
@@ -1189,6 +1357,13 @@ export class Controller {
             );
             break;
           }
+          if (
+            s.executionVersion === 2 &&
+            s.checks.some((check) => check.status === "unavailable")
+          )
+            throw new Error(
+              "Checks unavailable; restore infrastructure before resuming",
+            );
           this.emit(sessionId, "repair.required", {
             round: round + 1,
             blockers: gate.blockers,
