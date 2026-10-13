@@ -724,3 +724,145 @@ test("multiple repair owners receive only their findings and scoped assignments"
     /Add both inputs/,
   );
 });
+
+test("a contribution changing after commit intent cannot be accepted", async () => {
+  const plan = { criteria, tasks: [task("a", [], ["sum.cjs"])] };
+  const f = await delegationFixture(
+    featureAdapter(plan, { a: { "sum.cjs": "module.exports=(a,b)=>a+b;\n" } }),
+  );
+  const original = WorkspaceService.prototype.commit;
+  WorkspaceService.prototype.commit = async function (workspace, message) {
+    if (message.startsWith("TFVN: delegation "))
+      await writeFile(
+        join(workspace.path, "outside.txt"),
+        "Concurrent unreviewed mutation",
+      );
+    return original.call(this, workspace, message);
+  };
+  try {
+    const result = await f.controller.execute(
+      f.session.id,
+      "Build correct sum",
+    );
+    assert.equal(result.status, "blocked", result.summary);
+    const run = f.journal.checkpoint<{ id: string }>(
+      f.session.id,
+      "activeRun",
+    )!;
+    const record = new DelegationTaskStore(f.journal, f.session.id, run.id).get(
+      "a",
+    )!;
+    assert.equal(record.status, "blocked");
+    assert.equal(record.handoff, undefined);
+  } finally {
+    WorkspaceService.prototype.commit = original;
+  }
+});
+
+test("unavailable verification after owner repair resumes the repaired candidate without new repairs", async () => {
+  const plan = {
+    criteria,
+    tasks: [
+      task("a", [], ["sum.cjs"]),
+      { ...task("docs", [], ["notes.md"]), department: "docs" },
+    ],
+  };
+  const base = featureAdapter(plan, {
+    a: { "sum.cjs": "module.exports=(a,b)=>a+b;\n" },
+    docs: { "notes.md": "wrong notes" },
+  });
+  let reviewed = false;
+  const model: ModelAdapter = {
+    ...base,
+    async *stream(req): AsyncGenerator<ModelEvent> {
+      const prompt = String(req.messages[0]?.content);
+      if (
+        req.system.includes("ASSESSMENT CONTRACT") &&
+        req.system.includes("You are @review") &&
+        !reviewed
+      ) {
+        reviewed = true;
+        yield {
+          type: "text",
+          delta: JSON.stringify({
+            verdict: "changes_requested",
+            summary: "Fix notes",
+            findings: [
+              {
+                id: "F1",
+                severity: "high",
+                blocking: true,
+                description: "Wrong notes",
+                file: "notes.md",
+                evidence: ["notes.md"],
+              },
+            ],
+          }),
+        };
+      } else if (prompt.startsWith("Repair the blocking")) {
+        assert.ok(
+          req.system.includes("You are @docs"),
+          "Unavailable verification started an unrelated developer repair",
+        );
+        if (req.messages.at(-1)?.role !== "tool")
+          yield {
+            type: "tool_call",
+            call: {
+              id: "repair-notes",
+              name: "write",
+              arguments: { path: "notes.md", content: "Correct notes" },
+            },
+          };
+        else
+          yield {
+            type: "text",
+            delta: JSON.stringify({
+              outcome: "completed",
+              summary: "Corrected notes",
+              blockers: [],
+            }),
+          };
+      } else {
+        yield* base.stream(req);
+        return;
+      }
+      yield {
+        type: "usage",
+        usage: { inputTokens: 1, outputTokens: 1, cost: 0.001 },
+      };
+      yield { type: "finish", reason: "stop" };
+    },
+  };
+  const f = await delegationFixture(model);
+  const originalRun = f.controller.options.sandbox.run;
+  let unavailable = false;
+  f.controller.options.sandbox.run = async (request) => {
+    if (
+      !unavailable &&
+      (await readFile(join(request.workspace, "notes.md"), "utf8").catch(
+        () => "",
+      )) === "Correct notes"
+    ) {
+      unavailable = true;
+      throw new Error("Verification service temporarily unavailable");
+    }
+    return originalRun(request);
+  };
+  const first = await f.controller.execute(f.session.id, "Build correct sum");
+  assert.equal(first.status, "blocked");
+  assert.match(first.summary, /unavailable/);
+  const resumed = await f.controller.execute(f.session.id, "", {
+    resume: true,
+  });
+  assert.equal(resumed.status, "completed", resumed.summary);
+  assert.equal(resumed.revision, first.revision);
+  const repairs = f.journal
+    .events(f.session.id)
+    .filter((e) => e.type === "handoff")
+    .map((e) => e.payload as { taskId: string; department: string })
+    .filter((e) => e.taskId.startsWith("repair-"));
+  assert.deepEqual(
+    repairs.map((e) => e.department),
+    ["docs"],
+  );
+});

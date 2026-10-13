@@ -234,6 +234,30 @@ export async function executeDelegation(o: DelegationExecution) {
           await git(r.workspace!.path, ["reset", "--mixed", current]);
         } else
           revision = await o.workspaces.commit(r.workspace!, intent.message);
+        const committedHead = (
+          await git(r.workspace!.path, ["rev-parse", "HEAD"])
+        ).trim();
+        const committedMetadata = (
+          await git(r.workspace!.path, [
+            "show",
+            "-s",
+            "--format=%T%n%P%n%B",
+            revision,
+          ])
+        ).trimEnd();
+        const matchesIntent = paths.length
+          ? revision !== r.inputRevision &&
+            committedMetadata ===
+              `${intent.tree}\n${r.inputRevision}\n${intent.message}`
+          : revision === r.inputRevision &&
+            (
+              await git(r.workspace!.path, ["rev-parse", `${revision}^{tree}`])
+            ).trim() === intent.tree;
+        if (committedHead !== revision || !matchesIntent)
+          throw new DelegationTaskError(
+            "blocked",
+            "Committed contribution differs from recorded intent; reconciliation required",
+          );
         r = { ...r, commitIntent: { ...intent, commit: revision } };
         persist();
         await o.workspaces.assertClean(r.workspace!);

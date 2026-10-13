@@ -249,6 +249,8 @@ interface RunState {
   workspace?: Workspace;
   revision?: string;
   round: number;
+  /** V2 candidate preparation completed; resume verification without recomputing repairs. */
+  preparedRound?: number;
   checks: CheckRun[];
   reviews: ReviewVerdict[];
   artifacts: string[];
@@ -1090,7 +1092,10 @@ export class Controller {
               });
               continue;
             }
-          } else if (round > 0) {
+          } else if (
+            round > 0 &&
+            !(s.executionVersion === 2 && s.preparedRound === round)
+          ) {
             if (round === 2)
               await perform(
                 "architect",
@@ -1163,19 +1168,32 @@ export class Controller {
               }
             }
           }
-          await perform(
-            "test",
-            `developer-tests-${round}`,
-            `Inspect developer tests for ${request}. Add meaningful regression tests if missing and run the configured checks: ${JSON.stringify(o.config.project.checks)}.`,
-            s.workspace!.path,
-            "",
-            false,
-          );
-          s.revision = await workspaces.commit(
-            s.workspace!,
-            `TFVN: candidate ${round + 1}`,
-          );
-          save();
+          if (!(s.executionVersion === 2 && s.preparedRound === round)) {
+            await perform(
+              "test",
+              `developer-tests-${round}`,
+              `Inspect developer tests for ${request}. Add meaningful regression tests if missing and run the configured checks: ${JSON.stringify(o.config.project.checks)}.`,
+              s.workspace!.path,
+              "",
+              false,
+            );
+            s.revision = await workspaces.commit(
+              s.workspace!,
+              `TFVN: candidate ${round + 1}`,
+            );
+            if (s.executionVersion === 2) s.preparedRound = round;
+            save();
+          }
+          if (s.executionVersion === 2) {
+            await workspaces.assertClean(s.workspace!);
+            if (
+              (await git(s.workspace!.path, ["rev-parse", "HEAD"])).trim() !==
+              s.revision
+            )
+              throw new Error(
+                "Prepared candidate revision changed; reconciliation required",
+              );
+          }
           const changed = (
             await git(s.workspace!.path, [
               "diff",
@@ -1214,7 +1232,7 @@ export class Controller {
           }
           await ensureQa();
           const identity: EvidenceIdentity = {
-            candidate: s.revision,
+            candidate: s.revision!,
             base: s.snapshot.base,
             requirements: digest(s.plan.criteria),
             profile: digest({ checks: o.config.project.checks, qa: s.qaPlan }),
