@@ -235,3 +235,47 @@ test("unavailable verification pauses without speculative code repairs and resum
     journal.close();
   }
 });
+
+test("valid dynamic-route filenames survive contribution verification and durable acceptance", async () => {
+  const base = smallAdapter(() => {});
+  const adapter: ModelAdapter = {
+    ...base,
+    async *stream(request): AsyncGenerator<ModelEvent> {
+      for await (const event of base.stream(request)) {
+        yield event;
+        if (event.type === "tool_call" && event.call.name === "write")
+          yield {
+            type: "tool_call",
+            call: {
+              id: "route",
+              name: "write",
+              arguments: {
+                path: "app/[id]/page.tsx",
+                content: "export default function Page() { return null; }\n",
+              },
+            },
+          };
+      }
+    },
+  };
+  const { controller, journal, session } = await delegationFixture(adapter);
+  try {
+    const result = await controller.execute(
+      session.id,
+      "Fix sum and create a dynamic route",
+    );
+    assert.equal(result.status, "completed", result.summary);
+    const state = journal.checkpoint<{ id: string }>(session.id, "activeRun")!;
+    const task = new DelegationTaskStore(journal, session.id, state.id).get(
+      "implementation",
+    )!;
+    assert.equal(task.status, "accepted");
+    assert.ok(task.handoff!.changedPaths.includes("app/[id]/page.tsx"));
+    assert.match(
+      await readFile(join(result.workspace!, "app/[id]/page.tsx"), "utf8"),
+      /export default function Page/,
+    );
+  } finally {
+    journal.close();
+  }
+});

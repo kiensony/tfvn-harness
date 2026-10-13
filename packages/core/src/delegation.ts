@@ -27,7 +27,7 @@ export function normalizeDelegationPath(path: string): string {
   if (
     !path ||
     path !== path.trim() ||
-    /[\\:\u0000-\u001f\u007f*?\[\]]/.test(path) ||
+    /[\\:\u0000-\u001f\u007f*?]/.test(path) ||
     path.startsWith("/")
   )
     throw new Error(
@@ -159,6 +159,17 @@ export const workerReportSchema = z
       });
   });
 export type WorkerReport = z.infer<typeof workerReportSchema>;
+// Git supplies exact names, not scope expressions. Preserve legal filename
+// characters (including brackets and question marks) without normalization.
+const changedPathSchema = z
+  .string()
+  .min(1)
+  .refine(
+    (path) =>
+      !/[\\\u0000]/.test(path) &&
+      path.split("/").every((part) => part && part !== "." && part !== ".."),
+    "Invalid repository-relative changed path",
+  );
 const usageSchema = z
   .object({
     inputTokens: z.number().int().nonnegative(),
@@ -176,7 +187,7 @@ export const verifiedHandoffSchema = z
     report: workerReportSchema,
     inputRevision: nonempty,
     contributionCommit: nonempty.optional(),
-    changedPaths: z.array(pathSchema),
+    changedPaths: z.array(changedPathSchema),
     evidence: strings,
     usage: usageSchema,
   })

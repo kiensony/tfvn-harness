@@ -574,3 +574,41 @@ test("no-op handoffs cannot publish a contribution commit as accepted revision",
     journal.close();
   }
 });
+
+test("literal route brackets are valid scopes and exact Git paths retain filename characters", () => {
+  assert.equal(
+    validateDelegationPlan(
+      plan([task("route", { allowedPaths: ["app/[id]/page.tsx"] })]),
+      departments,
+    ).tasks[0]!.allowedPaths[0],
+    "app/[id]/page.tsx",
+  );
+  const journal = new Journal(":memory:");
+  const session = journal.createSession("/repository");
+  const store = new DelegationTaskStore(journal, session.id, "run-one");
+  const paths = ["app/[id]/page.tsx", "notes/summary?.md", "notes/ space .md"];
+  try {
+    store.save({
+      ...record("run-one", task("one", { allowedPaths: ["."] })),
+      status: "accepted",
+      handoff: {
+        taskId: "one",
+        department: "dev",
+        dependencies: [],
+        report: {
+          outcome: "completed",
+          summary: "Delivered files",
+          blockers: [],
+        },
+        inputRevision: "base",
+        contributionCommit: "commit",
+        changedPaths: paths,
+        evidence: ["verified"],
+        usage,
+      },
+    });
+    assert.deepEqual(store.get("one")!.handoff!.changedPaths, paths);
+  } finally {
+    journal.close();
+  }
+});
