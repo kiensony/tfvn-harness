@@ -22,6 +22,10 @@ export class CloudApi {
     if (!key || key.length > 200)
       throw new Error("An idempotency key is required");
     const submission = submissionSchema.parse(value);
+    if (/^\s*\/workflow\b/.test(submission.request))
+      throw new Error(
+        "Custom workflows and workflow planning are local; cloud execution is unsupported",
+      );
     validateSnapshot(submission.snapshot);
     for (const capability of [
       "read",
@@ -51,6 +55,10 @@ export class CloudApi {
     await this.store.append(id, "run.cancelled", {});
   }
   async steer(actor: Principal, id: string, text: string) {
+    if (/^\s*\/workflow\b/.test(text))
+      throw new Error(
+        "Custom workflows and workflow planning are local; cloud execution is unsupported",
+      );
     const run = await this.get(actor, id);
     if (!["queued", "running"].includes(run.status))
       throw new Error("Run is not active");

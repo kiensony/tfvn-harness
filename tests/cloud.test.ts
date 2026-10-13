@@ -246,3 +246,31 @@ test("HTTP API rejects anonymous requests and cross-owner artifact access", asyn
     );
   }
 });
+
+test("cloud API rejects workflow authoring, selection and steering before dispatch", async () => {
+  const api = new CloudApi(new MemoryCloudStore(), {
+    start: async () => {},
+    cancel: async () => {},
+  });
+  for (const request of [
+    "/workflow plan release",
+    "/workflow run release Fix sum",
+    "/workflow save",
+  ]) {
+    await assert.rejects(
+      api.submit(actor, request, { ...submission, request }),
+      /workflow.*local|cloud.*workflow/i,
+    );
+  }
+  const run = await api.submit(actor, "ordinary", submission);
+  await assert.rejects(
+    api.steer(actor, run.id, "/workflow plan release"),
+    /workflow.*local|cloud.*workflow/i,
+  );
+  assert.equal(
+    (await api.store.events(actor.id, run.id, 0)).filter(
+      (e) => e.type === "steering",
+    ).length,
+    0,
+  );
+});

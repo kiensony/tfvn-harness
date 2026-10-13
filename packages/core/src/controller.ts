@@ -5,6 +5,7 @@ import { z } from "zod";
 import {
   assessmentSchema,
   deliveryGate,
+  sameIdentity,
   routeSchema,
   VERSION,
   type Capability,
@@ -35,6 +36,19 @@ import {
 } from "./workspace.js";
 import { safePath } from "./paths.js";
 import { type ExtensionRegistry } from "./extensions.js";
+import {
+  WorkflowAuthoring,
+  controllerLibrary,
+  baseDepartments,
+} from "./workflow-authoring.js";
+import { validateWorkflow, type FrozenWorkflow } from "./workflow-library.js";
+import {
+  executeCustomStages,
+  routeWorkflowFailure,
+  validateWorkflowRunPlan,
+  workflowRunPlanSchema,
+  type CustomWorkflowState,
+} from "./custom-workflow.js";
 
 import {
   DelegationTaskStore,
@@ -237,7 +251,8 @@ const qaPlanSchema = z
 
 interface RunState {
   /** Absent in released checkpoints, which must retain legacy execution. */
-  executionVersion?: 1 | 2;
+  executionVersion?: 1 | 2 | 3;
+  custom?: CustomWorkflowState;
   id: string;
   request: string;
   configDigest: string;
@@ -268,6 +283,8 @@ interface RunState {
   result?: TaskResult;
 }
 export interface ControllerOptions {
+  placement?: "local" | "cloud";
+  libraryPath?: string;
   /** Cloud workers explicitly retain the legacy engine for this release. */
   executionVersion?: 1 | 2;
   repository: string;
@@ -296,10 +313,41 @@ export class Controller {
       resume?: boolean;
       snapshot?: SnapshotPolicy;
       steering?: () => string[] | Promise<string[]>;
+      workflow?: string | FrozenWorkflow;
     } = {},
   ): Promise<TaskResult> {
-    const o = this.options,
-      j = o.journal;
+    if (
+      this.options.journal.session(sessionId).repository !==
+      this.options.repository
+    )
+      throw new Error("Session belongs to another repository");
+    const workflowRun = /^\s*\/workflow\s+run\s+(\S+)\s+([\s\S]+)$/.exec(
+      request,
+    );
+    if (workflowRun) {
+      opts = { ...opts, workflow: workflowRun[1]! };
+      request = workflowRun[2]!;
+    }
+    const authoring = new WorkflowAuthoring(this.options);
+    if (
+      this.options.placement === "cloud" &&
+      (opts.workflow ||
+        /^\s*\/workflow\b/.test(request) ||
+        authoring.active(sessionId) ||
+        this.options.journal.checkpoint<RunState>(sessionId, "activeRun")
+          ?.executionVersion === 3)
+    )
+      throw new Error(
+        "Custom workflows and workflow planning are local; cloud execution is unsupported",
+      );
+    if (
+      !opts.workflow &&
+      (/^\s*\/workflow\b/.test(request) ||
+        (authoring.active(sessionId) && !/^\s*\//.test(request)))
+    )
+      return authoring.handle(sessionId, request, opts);
+    let o = this.options;
+    const j = o.journal;
     const session = j.session(sessionId);
     if (session.repository !== o.repository)
       throw new Error("Session belongs to another repository");
@@ -309,10 +357,40 @@ export class Controller {
       abort.signal,
     ]);
     let state = j.checkpoint<RunState>(sessionId, "activeRun");
+    if (opts.resume && opts.workflow)
+      throw new Error(
+        "Resume uses the frozen workflow; do not select a new workflow",
+      );
+    const selectedWorkflow = opts.workflow
+      ? typeof opts.workflow === "string"
+        ? await controllerLibrary(o).load(opts.workflow, baseDepartments(o))
+        : structuredClone(opts.workflow)
+      : undefined;
+    const frozenDepartments =
+      opts.resume && state?.custom
+        ? state.custom.departments
+        : selectedWorkflow
+          ? { ...o.config.departments, ...selectedWorkflow.departments }
+          : undefined;
+    if (frozenDepartments)
+      o = {
+        ...o,
+        config: {
+          ...o.config,
+          departments: structuredClone(frozenDepartments),
+        },
+      };
+    if (selectedWorkflow)
+      validateWorkflow(selectedWorkflow.definition, o.config.departments);
+    const configDigest = digest(
+      frozenDepartments
+        ? { ...o.config, personalDepartmentIds: undefined }
+        : o.config,
+    );
     if (
       opts.resume &&
       state?.configDigest !== undefined &&
-      state.configDigest !== digest(o.config)
+      state.configDigest !== configDigest
     )
       throw new Error(
         "Configuration changed; start a new run so prior evidence cannot be reused",
@@ -349,10 +427,22 @@ export class Controller {
     }
     if (!opts.resume || !state || superseded) {
       state = {
-        executionVersion: o.executionVersion ?? 2,
+        executionVersion: selectedWorkflow ? 3 : (o.executionVersion ?? 2),
+        ...(selectedWorkflow
+          ? {
+              custom: {
+                frozen: selectedWorkflow,
+                departments: structuredClone(o.config.departments),
+                cursor: 0,
+                attempt: 0,
+                retries: {},
+                attempts: [],
+              },
+            }
+          : {}),
         id: randomUUID(),
         request,
-        configDigest: digest(o.config),
+        configDigest,
         context: await this.context(sessionId),
         round: 0,
         checks: [],
@@ -374,7 +464,7 @@ export class Controller {
         }
       }
     } else {
-      if (state.configDigest !== digest(o.config))
+      if (state.configDigest !== configDigest)
         throw new Error(
           "Configuration changed; start a new run so prior evidence cannot be reused",
         );
@@ -389,6 +479,17 @@ export class Controller {
       const messages =
         (await opts.steering?.())?.filter((text) => text.trim()) ?? [];
       if (messages.length) {
+        if (s.custom) {
+          this.emit(sessionId, "workflow.steering", {
+            messages,
+            reason:
+              "Workflow inputs are frozen; start a new run with these instructions",
+          });
+          abort.abort(new Error("paused"));
+          throw new Error(
+            "Workflow inputs are frozen; start a new run with the new instructions",
+          );
+        }
         s.pendingMessages = [...(s.pendingMessages ?? []), ...messages];
         s.checks = [];
         s.reviews = [];
@@ -458,6 +559,13 @@ export class Controller {
           ? role.capabilities.filter((c) => c !== "edit")
           : role.capabilities,
         instructions: role.instructions + "\n" + extra,
+        ...(s.custom && readOnly
+          ? {
+              tools: role.tools.filter(
+                (name) => !o.extensions?.get(name)?.sideEffect,
+              ),
+            }
+          : {}),
       };
       const task: TaskSpec = {
         schemaVersion: 1,
@@ -654,6 +762,7 @@ export class Controller {
     }, 15000);
     renew.unref();
     try {
+      if (selectedWorkflow) authoring.deactivate(sessionId);
       save();
       j.setStatus(sessionId, "running");
       if (s.continuation && !s.snapshot) {
@@ -750,6 +859,10 @@ export class Controller {
         throw new Error(
           "Route requires cloud execution; submit an authorized snapshot with --cloud",
         );
+      if (s.custom && s.route.scope === "read")
+        throw new Error(
+          "Custom workflows require a writable task and final delivery verification",
+        );
       if (s.route.scope === "read") {
         const names = [s.route.owner, ...s.route.collaborators];
         let text = "";
@@ -776,6 +889,14 @@ export class Controller {
           throw new Error(
             "No check profile configured. Add required tests/build/static checks to .tfvn/config.yaml.",
           );
+        if (
+          s.custom &&
+          new Set(o.config.project.checks.map((check) => check.name)).size !==
+            o.config.project.checks.length
+        )
+          throw new Error(
+            "Duplicate configured check names cannot be resolved in a custom workflow",
+          );
         if (!s.snapshot) {
           s.snapshot = await workspaces.snapshot(
             opts.snapshot ?? { tracked: "head", untracked: [] },
@@ -799,7 +920,27 @@ export class Controller {
           save();
         }
         if (!s.plan) {
-          if (s.executionVersion === 2) {
+          if (s.custom) {
+            const planned = await structured(
+              "workflow run plan",
+              "planner",
+              "workflow-plan",
+              request,
+              inspectRoot,
+              `WORKFLOW RUN PLAN: Resolve repository-specific assignments for this saved workflow: ${JSON.stringify(s.custom.frozen.definition)}. Return ONLY JSON matching ${JSON.stringify(z.toJSONSchema(workflowRunPlanSchema, { io: "input" }))}. Preserve every stage and participant ID and department exactly. Do not invent stages. Give concrete allowedPaths, criteria, deliverables, and verification. Leave dependencies empty; the controller serializes overlapping writers in declared order. Available check profiles: ${JSON.stringify(o.config.project.checks)}.`,
+              (text) => validateWorkflowRunPlan(parseJson(text), s.custom!),
+            );
+            s.custom.plan = planned.value;
+            s.plan = {
+              criteria: planned.value.criteria,
+              tasks: planned.value.stages.flatMap((stage) =>
+                stage.tasks.map((task) => ({
+                  ...task,
+                  id: `${stage.id}-${task.id}`,
+                })),
+              ),
+            };
+          } else if (s.executionVersion === 2) {
             if (s.route.workflow === "small") {
               const selected = o.config.departments[dispatchResult.owner];
               const department =
@@ -901,10 +1042,134 @@ export class Controller {
             );
         }
         await ensureQa();
-        for (; s.round < 3; s.round++) {
+        for (; s.custom || s.round < 3; s.round++) {
           await readSteering();
           const round = s.round;
-          if (round === 0 && !s.workspace && s.executionVersion === 2) {
+          if (s.custom) {
+            const custom = s.custom;
+            if (custom.finalRejected) {
+              if (
+                !routeWorkflowFailure(
+                  custom,
+                  "final-verification",
+                  custom.frozen.definition.finalVerification.onFailure,
+                  custom.finalRejected,
+                )
+              ) {
+                save();
+                throw new Error(custom.waitingReason);
+              }
+              this.emit(sessionId, "workflow.repair", {
+                schemaVersion: 1,
+                stage: "final-verification",
+                attempt: custom.attempt,
+                revision: s.revision,
+                target: custom.frozen.definition.stages[custom.cursor]!.id,
+              });
+              save();
+            }
+            const available = new Set(controllerLibrary(o).tools);
+            for (const stage of custom.frozen.definition.stages)
+              for (const participant of stage.participants) {
+                const role = o.config.departments[participant.department.id]!;
+                for (const tool of role.tools)
+                  if (!available.has(tool))
+                    throw new Error(`Unavailable tool: ${tool}`);
+                if (participant.validation?.kind === "tests")
+                  new PermissionPolicy(o.grants).require(
+                    "execute",
+                    role.capabilities,
+                  );
+              }
+            const integrated = await executeCustomStages({
+              state: custom,
+              journal: j,
+              sessionId,
+              runId: s.id,
+              request,
+              workspaces,
+              snapshot: s.snapshot,
+              revision: s.revision ?? s.snapshot.commit,
+              workspace: s.workspace,
+              concurrency: Math.min(
+                o.config.limits.workers,
+                o.config.limits.implementationWorkers,
+                o.config.limits.modifyingPerRepo,
+              ),
+              signal,
+              parse: parseJson,
+              onEvent: o.onEvent,
+              save: () => {
+                const candidate = custom.attempts.findLast(
+                  (a) => a.revision && a.workspace,
+                );
+                if (candidate) {
+                  s.revision = candidate.revision;
+                  s.workspace = candidate.workspace;
+                }
+                save();
+              },
+              perform: (department, id, input, root, readOnly, dependencies) =>
+                perform(
+                  department,
+                  id,
+                  input.prompt,
+                  root,
+                  input.extra,
+                  readOnly,
+                  { input, dependencies },
+                ),
+              checkNames: o.config.project.checks.map((c) => c.name),
+              check: async (name, revision, id) => {
+                const check = o.config.project.checks.find(
+                  (c) => c.name === name,
+                )!;
+                const scratch = await workspaces.create(
+                  s.snapshot!,
+                  id,
+                  revision,
+                );
+                let observed: ObservedCommand;
+                try {
+                  observed = await this.runObserved(
+                    sessionId,
+                    scratch,
+                    name,
+                    check.command,
+                    signal,
+                    { timeoutMs: check.timeoutMs, readOnly: true },
+                  );
+                } finally {
+                  await workspaces.discard(scratch);
+                }
+                const artifact = await o.artifacts.put(observed.log);
+                s.artifacts.push(artifact);
+                return {
+                  schemaVersion: 1,
+                  id: randomUUID(),
+                  identity: {
+                    candidate: revision,
+                    base: s.snapshot!.base,
+                    requirements: digest(s.plan!.criteria),
+                    profile: digest(o.config.project.checks),
+                    environment: o.sandbox.identity,
+                    toolVersion: VERSION,
+                    baseline: digest(s.baselineTests),
+                  },
+                  name,
+                  command: check.command,
+                  status: observed.status,
+                  exitCode: observed.exitCode,
+                  evidence: [artifact],
+                  logTail: logTail(observed.log),
+                };
+              },
+            });
+            s.workspace = integrated.workspace;
+            s.revision = integrated.revision;
+            s.preparedRound = round;
+            save();
+          } else if (round === 0 && !s.workspace && s.executionVersion === 2) {
             const selected = o.config.departments[s.route.owner];
             const integrator =
               selected?.scope === "write" &&
@@ -1168,7 +1433,10 @@ export class Controller {
               }
             }
           }
-          if (!(s.executionVersion === 2 && s.preparedRound === round)) {
+          if (
+            !s.custom &&
+            !(s.executionVersion === 2 && s.preparedRound === round)
+          ) {
             await perform(
               "test",
               `developer-tests-${round}`,
@@ -1184,7 +1452,7 @@ export class Controller {
             if (s.executionVersion === 2) s.preparedRound = round;
             save();
           }
-          if (s.executionVersion === 2) {
+          if (s.executionVersion === 2 || s.custom) {
             await workspaces.assertClean(s.workspace!);
             if (
               (await git(s.workspace!.path, ["rev-parse", "HEAD"])).trim() !==
@@ -1240,11 +1508,38 @@ export class Controller {
             toolVersion: VERSION,
             baseline: digest(s.baselineTests ?? []),
           };
-          s.checks = [];
-          s.reviews = [];
+          if (s.custom && s.custom.verificationAttempt === s.custom.attempt) {
+            s.checks = s.checks.filter((check) =>
+              sameIdentity(check.identity, identity),
+            );
+            s.reviews = s.reviews.filter(
+              (review) =>
+                sameIdentity(review.identity, identity) &&
+                review.verdict !== "blocked",
+            );
+          } else {
+            s.checks = [];
+            s.reviews = [];
+            if (s.custom) s.custom.verificationAttempt = s.custom.attempt;
+          }
           save();
           for (const check of o.config.project.checks) {
             await readSteering();
+            if (
+              s.custom &&
+              s.checks.some(
+                (record) =>
+                  record.origin === "project" &&
+                  record.name === check.name &&
+                  record.status !== "unavailable",
+              )
+            )
+              continue;
+            if (s.custom)
+              s.checks = s.checks.filter(
+                (record) =>
+                  record.origin !== "project" || record.name !== check.name,
+              );
             this.emit(sessionId, "check.started", {
               name: check.name,
               command: check.command,
@@ -1274,6 +1569,7 @@ export class Controller {
               id: randomUUID(),
               identity,
               name: check.name,
+              ...(s.custom ? { origin: "project" as const } : {}),
               command: check.command,
               status: observed.status,
               exitCode: observed.exitCode,
@@ -1286,22 +1582,47 @@ export class Controller {
             save();
             this.emit(sessionId, "check.completed", record);
           }
-          const baselineRecord = await this.runBaseline(
-            sessionId,
-            workspaces,
-            s.snapshot!,
-            s.revision!,
-            s.baselineTests ?? [],
-            round,
-            identity,
-            signal,
-          );
-          s.checks.push(baselineRecord);
-          s.artifacts.push(...baselineRecord.evidence);
-          save();
-          this.emit(sessionId, "check.completed", baselineRecord);
+          if (
+            !s.custom ||
+            !s.checks.some(
+              (record) =>
+                record.origin === "baseline" && record.status !== "unavailable",
+            )
+          ) {
+            if (s.custom)
+              s.checks = s.checks.filter(
+                (record) => record.origin !== "baseline",
+              );
+            const baselineRecord = await this.runBaseline(
+              sessionId,
+              workspaces,
+              s.snapshot!,
+              s.revision!,
+              s.baselineTests ?? [],
+              round,
+              identity,
+              signal,
+            );
+            if (s.custom) baselineRecord.origin = "baseline";
+            s.checks.push(baselineRecord);
+            s.artifacts.push(...baselineRecord.evidence);
+            save();
+            this.emit(sessionId, "check.completed", baselineRecord);
+          }
           await workspaces.assertClean(s.workspace!);
-          if (s.qaPlan) {
+          if (
+            s.qaPlan &&
+            (!s.custom ||
+              !s.checks.some(
+                (record) =>
+                  record.origin === "independent-qa" &&
+                  record.status !== "unavailable",
+              ))
+          ) {
+            if (s.custom)
+              s.checks = s.checks.filter(
+                (record) => record.origin !== "independent-qa",
+              );
             const qaWorkspace = await workspaces.create(
               s.snapshot,
               "acceptance",
@@ -1335,6 +1656,7 @@ export class Controller {
               id: randomUUID(),
               identity,
               name: "independent-qa",
+              ...(s.custom ? { origin: "independent-qa" as const } : {}),
               command: s.qaPlan.command,
               status: observed.status,
               exitCode: observed.exitCode,
@@ -1352,7 +1674,13 @@ export class Controller {
             if (s.route.workflow !== "small") assessors.push("qa");
             if (s.route.workflow === "sensitive") assessors.push("security");
             for (const dept of assessors) {
-              const assessmentId = `${dept}-${round}-${digest(identity).slice(0, 16)}`;
+              if (
+                s.custom &&
+                s.reviews.some((review) => review.department === dept)
+              )
+                continue;
+              const generationKey = `${s.custom?.attempt}:${dept}:${digest(identity)}`;
+              const assessmentId = `${dept}-${round}-${digest(identity).slice(0, 16)}${s.custom ? `-attempt-${s.custom.attempt}-generation-${s.custom.reviewGenerations?.[generationKey] ?? 0}` : ""}`;
               let ws = s.tasks[assessmentId]?.workspace;
               if (!ws) {
                 ws = await workspaces.create(
@@ -1373,6 +1701,11 @@ export class Controller {
                 (text) => assessmentSchema.parse(parseJson(text)),
               );
               const assessment = assessed.value;
+              if (s.custom && assessment.verdict === "blocked") {
+                s.custom.reviewGenerations ??= {};
+                s.custom.reviewGenerations[generationKey] =
+                  (s.custom.reviewGenerations[generationKey] ?? 0) + 1;
+              }
               const verdict: ReviewVerdict = {
                 schemaVersion: 1,
                 id: randomUUID(),
@@ -1399,12 +1732,28 @@ export class Controller {
             o.config.project.checks.map((c) => c.name),
           );
           if (gate.ready) {
+            if (s.custom) delete s.custom.waitingReason;
             s.result = this.result(
               s,
               "completed",
               `Ready for human review on ${s.workspace!.branch}. All configured checks passed and required Claude assessments approved this revision.`,
             );
             break;
+          }
+          if (s.custom) {
+            if (
+              s.checks.some((check) => check.status === "unavailable") ||
+              s.reviews.some((review) => review.verdict === "blocked")
+            )
+              throw new Error(
+                "Final verification unavailable or blocked; restore infrastructure before resuming",
+              );
+            s.custom.finalRejected =
+              gate.blockers.join("; ") +
+              "\n" +
+              JSON.stringify({ checks: s.checks, reviews: s.reviews });
+            save();
+            continue;
           }
           if (
             s.executionVersion === 2 &&
@@ -1430,6 +1779,8 @@ export class Controller {
       if (!s.result) throw new Error("Workflow ended without a deliverable");
     } catch (e) {
       const cancelled = signal.aborted && signal.reason?.message !== "paused";
+      if (s.custom)
+        s.custom.waitingReason = String(e instanceof Error ? e.message : e);
       s.result = this.result(
         s,
         s.pendingMessages?.length

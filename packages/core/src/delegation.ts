@@ -7,6 +7,7 @@ import {
 } from "./contracts.js";
 import { departments } from "./departments.js";
 import { Journal } from "./journal.js";
+import { type CustomWorkflowState } from "./custom-workflow.js";
 
 const nonempty = z
   .string()
@@ -398,12 +399,17 @@ export interface DelegationTaskRow {
   reason?: string;
   usage: Usage;
   acceptedRevision?: string;
+  stage?: string;
+  attempt?: number;
+  gateOutcome?: string;
+  inputRevision?: string;
 }
 export interface DelegationTaskProjection {
   schemaVersion: 1;
   sessionId: string;
   runId?: string;
-  executionVersion: 1 | 2;
+  executionVersion: 1 | 2 | 3;
+  workflow?: { name: string; revision: number; waitingReason?: string };
   tasks: DelegationTaskRow[];
 }
 export function delegationTaskProjection(
@@ -413,7 +419,8 @@ export function delegationTaskProjection(
   const session = journal.session(sessionId);
   const active = journal.checkpoint<{
     id?: string;
-    executionVersion?: 1 | 2;
+    executionVersion?: 1 | 2 | 3;
+    custom?: CustomWorkflowState;
     plan?: {
       tasks?: { id: string; department: string; dependencies: string[] }[];
     };
@@ -428,6 +435,54 @@ export function delegationTaskProjection(
     executionVersion,
     tasks: [],
   };
+  if (active?.custom && active.id) {
+    const custom = active.custom;
+    projection.workflow = {
+      name: custom.frozen.definition.name,
+      revision: custom.frozen.definition.revision,
+      waitingReason: custom.waitingReason,
+    };
+    for (const attempt of custom.attempts) {
+      const records = new DelegationTaskStore(
+        journal,
+        sessionId,
+        attempt.runId,
+      ).list();
+      const stage = custom.plan?.stages.find((s) => s.id === attempt.stage);
+      for (const task of stage?.tasks ?? []) {
+        const record = records.find((r) => r.assignment.id === task.id);
+        const member = attempt.members[task.id];
+        projection.tasks.push({
+          id: `${attempt.stage}/${task.id}`,
+          owner: task.department,
+          department: task.department,
+          dependencies: task.dependencies,
+          status:
+            record?.status ??
+            (member?.outcome === "passed"
+              ? "accepted"
+              : member?.outcome === "rejected"
+                ? "failed"
+                : member?.outcome === "blocked" || attempt.outcome === "blocked"
+                  ? "blocked"
+                  : member
+                    ? "running"
+                    : "queued"),
+          reason: record?.reason ?? member?.reason ?? attempt.reason,
+          usage: record?.usage ??
+            member?.usage ?? { inputTokens: 0, outputTokens: 0, cost: 0 },
+          acceptedRevision:
+            record?.acceptedRevision ??
+            (member?.outcome === "passed" ? attempt.inputRevision : undefined),
+          stage: attempt.stage,
+          attempt: attempt.attempt,
+          gateOutcome: member?.outcome,
+          inputRevision: record?.inputRevision ?? attempt.inputRevision,
+        });
+      }
+    }
+    return projection;
+  }
   if (executionVersion === 2 && active?.id) {
     const records = new DelegationTaskStore(
       journal,

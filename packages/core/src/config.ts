@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { parse } from "yaml";
 import { z } from "zod";
 import { departments } from "./departments.js";
+import { WorkflowLibrary } from "./workflow-library.js";
 import {
   modelSchema,
   capabilitySchema,
@@ -93,6 +94,7 @@ export type CheckProfile = z.infer<typeof checkSchema>;
 export interface Config extends z.infer<typeof trustedSchema> {
   project: z.infer<typeof projectSchema>;
   departments: Record<string, DepartmentSpec>;
+  personalDepartmentIds?: string[];
 }
 export function loadConfig(input: {
   project?: unknown;
@@ -162,11 +164,24 @@ export async function readConfig(
   repository: string,
   trustedPath = process.env.TFVN_CONFIG ??
     join(homedir(), ".config", "tfvn", "config.yaml"),
+  libraryPath?: string | false,
 ): Promise<Config> {
-  return loadConfig({
+  const config = loadConfig({
     project: await yamlFile(join(repository, ".tfvn", "config.yaml")),
     trusted: await yamlFile(trustedPath),
   });
+  if (libraryPath === false) return config;
+  const registry = await new WorkflowLibrary(libraryPath).registry(
+    config.departments,
+  );
+  const personalDepartmentIds = Object.keys(registry).filter(
+    (id) => !Object.hasOwn(config.departments, id),
+  );
+  return {
+    ...config,
+    departments: registry,
+    ...(personalDepartmentIds.length ? { personalDepartmentIds } : {}),
+  };
 }
 export function credentials(config: Config, provider: Provider): string {
   const ep = config.providers[provider];

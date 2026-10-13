@@ -91,7 +91,41 @@ Local state defaults to `~/.local/state/tfvn`; use `--state` or `TFVN_STATE_DIR`
 
 New local coding runs use structured delegation by default. Each assignment names its acceptance criteria, deliverables, verification commands and allowed paths. Workers use isolated workspaces and return structured reports; verified handoffs carry changes, evidence, usage and revision identity to dependent workers. Acceptance requires controller verification and integration. Pause, cancellation or a terminal task failure stops new admissions and drains active workers, preserving accepted siblings. Resume retains frozen inputs and workspaces, skips accepted tasks and retries eligible interrupted work; failed or blocked tasks stop admissions until reconciled. Legacy checkpoints continue through their original workflow. Cloud execution currently retains the legacy workflow.
 
-Terminal controls: `/plan`, `/build`, `/test`, `/review`, `/team`, `/tasks`, `/diff`, `/context`, `/model`, `/budget`, `/permissions`, `/pause`, `/resume`, `/cancel`. `/model` lists assignments; `/budget` shows spending and limits; edit trusted settings between sessions to change them. `/permissions read,edit,execute` changes the current session's grants. Ctrl-C cancels active work, or exits when idle. `/context` expands detailed event traces. Messages sent during a run return through the coordinator, preserve existing work, and invalidate earlier requirements and evidence before delivery.
+Terminal controls: `/plan`, `/build`, `/test`, `/review`, `/workflow`, `/team`, `/tasks`, `/diff`, `/context`, `/model`, `/budget`, `/permissions`, `/pause`, `/resume`, `/cancel`. `/model` lists assignments; `/budget` shows spending and limits; edit trusted settings between sessions to change them. `/permissions read,edit,execute` changes the current session's grants. Ctrl-C cancels active work, or exits when idle. `/context` expands detailed event traces. Messages sent during an ordinary run return through the coordinator, preserve existing work, and invalidate earlier requirements and evidence before delivery.
+
+## Reusable personal workflows
+
+Use `/workflow plan <name>` in the terminal to design or revise a workflow with the configured planner model. Continue in plain language, including department mentions. Planning has read authority only; mentions describe the draft and never launch workers. The planner can propose personal departments with their model, instructions, tools and capabilities. The preview includes every stage, pass condition, failure route, retry limit, proposed department revision and required final verification. Unresolved choices prevent saving.
+
+```text
+/workflow plan release Develop, then test and security audit in parallel, then prepare operations and infrastructure locally
+...continue the planning conversation...
+/workflow save
+/workflow show release
+/workflow run release Fix the pagination boundary bug
+```
+
+Saving does not execute anything. Workflows and personal departments live in `~/.config/tfvn/library`; `--library <path>` selects another library. Revisions are immutable, and workflows pin the personal department revisions they use. Personal profiles appear in `tfvn departments`, `/team` and mention routing. IDs cannot shadow built-in or project profiles. Profiles never grant permissions or enable unavailable tools.
+
+The noninteractive equivalents support journaled planning sessions:
+
+```bash
+tfvn workflow plan release 'Develop, test and audit, then prepare operations' --json
+tfvn workflow plan release 'On validation failure, retry development twice' --session <session>
+tfvn workflow save --session <session>
+tfvn workflow list
+tfvn workflow show release
+tfvn workflow run release 'Fix pagination' --allow edit,execute
+tfvn run 'Fix pagination' --workflow release --allow edit,execute
+```
+
+Select a workflow explicitly for each run. The planner resolves its assignments and allowed paths against the current repository, and `$project` check selectors use that repository's configured checks. Work stages run independent writers concurrently and serialize overlapping paths in declared order. Validation participants inspect one frozen revision with no editing authority. Test gates require recorded command results; review gates require structured assessments with evidence. All participants must succeed before the next stage starts.
+
+Saved failure routes either pause progression or repair an earlier work stage. Selected repair routes default to two retries, shown in the preview. Repairs start from the latest candidate and rerun the target and subsequent stages with fresh evidence. Retry exhaustion, missing permissions, malformed reports, uncertain side effects and unavailable infrastructure block progression and preserve the journal and workspaces. Resume retains completed participants and checks within the current attempt; it does not reset retry counters. A paused rejection requires a new run or deliberate reconciliation, rather than implicit approval.
+
+Every candidate still passes the existing risk classification, repository and baseline checks, independent acceptance checks where required, and mandatory Claude reviewers. Custom department approvals cannot replace those reviewers. `/tasks`, `tfvn tasks` and status JSON include stage, attempt, gate outcome, waiting reason, usage and revisions. New workflow runs use execution checkpoint version 3; older versions retain their original execution paths.
+
+Workflow structure, effective profiles and run inputs stay fixed during execution. Editing the library affects future runs. New instructions during a workflow pause it and require a new run; changing structure requires a new saved revision. Operations and infrastructure stages prepare and validate local changes. Cloud execution, deployment, arbitrary branching and invented runtime stages are outside this version; `--cloud` is rejected for custom workflows.
 
 ## Cloud development
 

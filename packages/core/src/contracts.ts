@@ -96,6 +96,8 @@ export interface CheckRun {
   id: string;
   identity: EvidenceIdentity;
   name: string;
+  /** Controller-owned verification category; names are user-configurable. */
+  origin?: "project" | "baseline" | "independent-qa";
   status: "passed" | "failed" | "unavailable";
   command: string[];
   exitCode: number | null;

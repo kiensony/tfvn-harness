@@ -30,6 +30,8 @@ export interface DelegationExecution {
   store: DelegationTaskStore;
   workspaces: WorkspaceService;
   snapshot: Snapshot;
+  /** Candidate inherited from the previous workflow stage. Legacy runs use the snapshot. */
+  inputRevision?: string;
   concurrency: number;
   signal: AbortSignal;
   perform: (
@@ -109,7 +111,7 @@ export async function executeDelegation(o: DelegationExecution) {
           const base = commits.length
             ? (await o.integrate(commits, `dependencies-${r.assignment.id}`))
                 .revision
-            : o.snapshot.commit;
+            : (o.inputRevision ?? o.snapshot.commit);
           r = {
             ...r,
             workspace: await o.workspaces.create(
@@ -317,6 +319,7 @@ export async function integrateDelegation(o: {
   runId: string;
   service: WorkspaceService;
   snapshot: Snapshot;
+  inputRevision?: string;
   commits: string[];
   label: string;
   signal?: AbortSignal;
@@ -358,11 +361,15 @@ export async function integrateDelegation(o: {
         }
       }, 15000);
       renewal.unref();
-      const operation = `delegation-integration:${o.runId}:${o.label}:${digest(o.commits)}`;
+      const operation = `delegation-integration:${o.runId}:${o.label}:${digest(o.inputRevision ? { commits: o.commits, inputRevision: o.inputRevision } : o.commits)}`;
       try {
         const state = o.journal.beginOperation(
           operation,
-          digest({ snapshot: o.snapshot.id, commits: o.commits }),
+          digest({
+            snapshot: o.snapshot.id,
+            commits: o.commits,
+            ...(o.inputRevision ? { inputRevision: o.inputRevision } : {}),
+          }),
         );
         if (state === "done") {
           const result = o.journal.operationResult<{
@@ -384,7 +391,11 @@ export async function integrateDelegation(o: {
             "Uncertain integration operation; reconcile workspace before resuming",
           );
         assertLease();
-        const workspace = await o.service.create(o.snapshot, o.label);
+        const workspace = await o.service.create(
+          o.snapshot,
+          o.label,
+          o.inputRevision,
+        );
         o.journal.saveCheckpoint(o.sessionId, operation, {
           workspace,
           commits: o.commits,

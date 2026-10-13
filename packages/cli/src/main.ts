@@ -8,6 +8,7 @@ import { delegationTaskProjection } from "../../core/src/delegation.js";
 import { ArtifactStore } from "../../core/src/artifacts.js";
 import { networkTools } from "../../core/src/network.js";
 import { Controller } from "../../core/src/controller.js";
+import { WorkflowLibrary } from "../../core/src/workflow-library.js";
 import { DockerSandbox } from "../../core/src/sandbox.js";
 import { adapterFor, MockAdapter } from "../../providers/src/index.js";
 import {
@@ -18,7 +19,7 @@ import {
 import { runProcess } from "../../core/src/process.js";
 import { publishDraft } from "../../core/src/publication.js";
 import { outputEvent, oneEvent, terminalText } from "./output.js";
-const help = `TFVN Harness ${VERSION} (internal development build)\n\nUsage:\n  tfvn                         Interactive terminal\n  tfvn run "request"           Execute a request\n  tfvn resume <session>        Resume persisted work\n  tfvn status <session>        Inspect progress\n  tfvn tasks <session>         Inspect current delegated tasks\n  tfvn departments             Department profiles\n  tfvn doctor [--live]          Check tools and provider setup\n\nOptions:\n  --json                       Versioned JSON events\n  --repo <path>                Repository (default: current directory)\n  --state <path>               Local journal/artifact directory\n  --config <path>              Trusted user settings\n  --allow edit,execute         Explicit capabilities for this run\n  --snapshot head|working      Tracked source policy (default: head)\n  --include <path>             Select an untracked file (repeatable)\n  --cloud                      Submit authorized snapshot to configured cloud\n  --pr                         Publish a verified branch and draft GitHub PR\n  --mock                       Offline read-only demonstration\n  --help / --version\n`;
+const help = `TFVN Harness ${VERSION} (internal development build)\n\nUsage:\n  tfvn                         Interactive terminal\n  tfvn run "request"           Execute a request\n  tfvn resume <session>        Resume persisted work\n  tfvn status <session>        Inspect progress\n  tfvn tasks <session>         Inspect current delegated tasks\n  tfvn workflow plan <name>    Plan or revise a reusable workflow\n  tfvn workflow save           Save a preview (--session <id>)\n  tfvn workflow list           List personal workflows\n  tfvn workflow show <name>    Inspect a saved workflow\n  tfvn workflow run <name> <request>  Run a saved workflow\n  tfvn departments             Department profiles\n  tfvn doctor [--live]          Check tools and provider setup\n\nOptions:\n  --json                       Versioned JSON events\n  --repo <path>                Repository (default: current directory)\n  --state <path>               Local journal/artifact directory\n  --config <path>              Trusted user settings\n  --library <path>             Personal workflow/department library\n  --workflow <name>            Select a saved workflow for run\n  --session <id>               Continue a planning conversation\n  --allow edit,execute         Explicit capabilities for this run\n  --snapshot head|working      Tracked source policy (default: head)\n  --include <path>             Select an untracked file (repeatable)\n  --cloud                      Submit authorized snapshot to configured cloud\n  --pr                         Publish a verified branch and draft GitHub PR\n  --mock                       Offline read-only demonstration\n  --help / --version\n`;
 async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
@@ -27,6 +28,9 @@ async function main() {
       repo: { type: "string" },
       state: { type: "string" },
       config: { type: "string" },
+      library: { type: "string" },
+      workflow: { type: "string" },
+      session: { type: "string" },
       allow: { type: "string" },
       snapshot: { type: "string" },
       include: { type: "string", multiple: true },
@@ -56,6 +60,15 @@ async function main() {
     );
   const command = positionals[0] ?? "interactive";
   if (
+    values.cloud &&
+    (values.workflow ||
+      command === "workflow" ||
+      /^\s*\/workflow\b/.test(positionals[1] ?? ""))
+  )
+    throw new Error(
+      "Custom workflows and workflow planning are local; --cloud is not supported",
+    );
+  if (
     ![
       "interactive",
       "run",
@@ -64,9 +77,30 @@ async function main() {
       "tasks",
       "departments",
       "doctor",
+      "workflow",
     ].includes(command)
   )
     throw new Error(`Unknown command ${command}`);
+  const workflowAction = command === "workflow" ? positionals[1] : undefined;
+  if (
+    command === "workflow" &&
+    !["plan", "save", "list", "show", "run"].includes(workflowAction ?? "")
+  )
+    throw new Error(
+      "Use tfvn workflow plan <name> [instructions], save --session <id>, list, show <name>, or run <name> <request>",
+    );
+  if (
+    command === "workflow" &&
+    ["plan", "show", "run"].includes(workflowAction!) &&
+    !positionals[2]
+  )
+    throw new Error("Workflow name is required");
+  if (workflowAction === "run" && !positionals[3])
+    throw new Error("Workflow run requires a request");
+  if (workflowAction === "save" && !values.session)
+    throw new Error("Workflow save requires --session <planning-session>");
+  if (values.workflow && command !== "run")
+    throw new Error("--workflow is used with tfvn run");
   if (
     (command === "run" && !positionals[1]) ||
     (["resume", "status", "tasks"].includes(command) && !positionals[1])
@@ -93,9 +127,11 @@ async function main() {
       );
       return;
     }
-    if (command === "resume" || command === "status")
-      repository = journal.session(positionals[1]!).repository;
-    const config = await readConfig(repository, values.config);
+    if (command === "resume" || command === "status" || values.session)
+      repository = journal.session(
+        values.session ?? positionals[1]!,
+      ).repository;
+    const config = await readConfig(repository, values.config, values.library);
     const sandbox = new DockerSandbox(config.sandboxImage);
     const json = values.json ?? false;
     const single = (type: string, payload: unknown) => {
@@ -106,6 +142,21 @@ async function main() {
           terminalText(JSON.stringify(payload, null, 2)) + "\n",
         );
     };
+    if (workflowAction === "list" || workflowAction === "show") {
+      const library = new WorkflowLibrary(values.library);
+      const base = Object.fromEntries(
+        Object.entries(config.departments).filter(
+          ([id]) => !config.personalDepartmentIds?.includes(id),
+        ),
+      );
+      single(
+        `workflow.${workflowAction}`,
+        workflowAction === "list"
+          ? { workflows: await library.list() }
+          : await library.load(positionals[2]!, base),
+      );
+      return;
+    }
     if (command === "departments") {
       single("departments", { departments: Object.values(config.departments) });
       return;
@@ -208,6 +259,8 @@ async function main() {
           session: journal.session(id),
           spending: journal.spending(id),
           result: journal.checkpoint<any>(id, "activeRun")?.result,
+          tasks: delegationTaskProjection(journal, id),
+          planning: journal.checkpoint(id, "workflowDraft"),
           events: journal.events(id).slice(-30),
         });
       return;
@@ -226,9 +279,24 @@ async function main() {
     if (values.snapshot && !["head", "working"].includes(values.snapshot))
       throw new Error("Snapshot must be head or working");
     const session =
-      command === "resume"
-        ? journal.session(positionals[1]!)
+      command === "resume" || values.session
+        ? journal.session(values.session ?? positionals[1]!)
         : journal.createSession(repository);
+    if (
+      (values.cloud || journal.checkpoint(session.id, "remote")) &&
+      (values.workflow ||
+        workflowAction ||
+        /^\s*\/workflow\b/.test(positionals[1] ?? "") ||
+        journal.checkpoint<{ executionVersion?: number }>(
+          session.id,
+          "activeRun",
+        )?.executionVersion === 3 ||
+        journal.checkpoint<{ active?: boolean }>(session.id, "workflowDraft")
+          ?.active)
+    )
+      throw new Error(
+        "Custom workflows and workflow planning are local; --cloud is not supported",
+      );
     const onEvent = (event: Parameters<typeof outputEvent>[0]) =>
       outputEvent(event, json);
     const saved = journal.checkpoint<{ grants: Capability[]; mock: boolean }>(
@@ -278,6 +346,7 @@ async function main() {
       grants,
       onEvent,
       mock,
+      libraryPath: values.library,
       extensions: networkTools(config.allowedOrigins),
     });
     if (command === "interactive") {
@@ -301,11 +370,16 @@ async function main() {
     process.once("SIGTERM", cancel);
     try {
       const request =
-        command === "resume" ? "" : positionals.slice(1).join(" ");
+        command === "resume"
+          ? ""
+          : command === "workflow"
+            ? `/workflow ${positionals.slice(1).join(" ")}`
+            : positionals.slice(1).join(" ");
       if (request) journal.append(session.id, "message", { text: request });
       const result = await controller.execute(session.id, request, {
         signal: abort.signal,
         resume: command === "resume",
+        workflow: values.workflow,
         snapshot: {
           tracked: values.snapshot === "working" ? "working" : "head",
           untracked: values.include ?? [],

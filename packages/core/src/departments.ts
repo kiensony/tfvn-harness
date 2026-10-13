@@ -154,6 +154,7 @@ export const commands = [
   "pause",
   "resume",
   "cancel",
+  "workflow",
 ];
 export function activeText(text: string): string {
   let fence: string | undefined;
@@ -196,6 +197,14 @@ export function dispatch(
   registry = departments,
 ): Dispatch {
   const active = origin === "user" ? activeText(text) : "";
+  if (/^\s*\/workflow\b/.test(active))
+    return {
+      owner: "planner",
+      departments: [],
+      command: "workflow",
+      text,
+      readonlyHint: true,
+    };
   const names = [
     ...new Set(
       [

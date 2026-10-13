@@ -2,6 +2,7 @@ import React, { useState, useRef } from "react";
 import { Box, Text, useInput, useApp, render } from "ink";
 import { Controller } from "../../core/src/controller.js";
 import { dispatch } from "../../core/src/departments.js";
+import { WorkflowAuthoring } from "../../core/src/workflow-authoring.js";
 import { git } from "../../core/src/workspace.js";
 import { delegationTaskProjection } from "../../core/src/delegation.js";
 import {
@@ -28,7 +29,7 @@ function App({
   const [input, setInput] = useState(""),
     [lines, setLines] = useState<string[]>([
       "TFVN Harness · @assistant is the default for every message.",
-      "/team /tasks /diff /context /model /budget /permissions /pause /resume /cancel",
+      "/workflow plan|save|list|show|run /team /tasks /diff /context /model /budget /permissions /pause /resume /cancel",
     ]);
   const [busy, setBusy] = useState(false),
     [result, setResult] = useState<TaskResult>(),
@@ -167,7 +168,19 @@ function App({
       }
       return;
     }
-    dispatch(text);
+    if (
+      command === "/workflow" ||
+      (new WorkflowAuthoring(controller.options).active(sessionId) &&
+        !command?.startsWith("/"))
+    ) {
+      if (busy) {
+        print("Wait for the current run to stop before planning a workflow.");
+        return;
+      }
+      await launch(text);
+      return;
+    }
+    dispatch(text, "user", controller.options.config.departments);
     await launch(text);
   };
   useInput((text, key) => {

@@ -93,7 +93,7 @@ export function createActivities(
           "-m",
           "Uploaded source snapshot",
         ]);
-        const config = await readConfig(repo);
+        const config = await readConfig(repo, undefined, false);
         config.limits.modifyingPerRepo = 1; // One sandbox at a time per admitted cloud activity.
         const ledger =
           store instanceof PostgresCloudStore
@@ -109,6 +109,7 @@ export function createActivities(
         journal = new Journal(join(state, "sessions.sqlite"));
         const session = journal.createSession(repo, runId);
         const controller = new Controller({
+          placement: "cloud",
           executionVersion: 1,
           repository: repo,
           stateRoot: state,
