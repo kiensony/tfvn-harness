@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 import { readConfig, credentials } from "../../core/src/config.js";
 import { Journal } from "../../core/src/journal.js";
+import { delegationTaskProjection } from "../../core/src/delegation.js";
 import { ArtifactStore } from "../../core/src/artifacts.js";
 import { networkTools } from "../../core/src/network.js";
 import { Controller } from "../../core/src/controller.js";
@@ -17,7 +18,7 @@ import {
 import { runProcess } from "../../core/src/process.js";
 import { publishDraft } from "../../core/src/publication.js";
 import { outputEvent, oneEvent, terminalText } from "./output.js";
-const help = `TFVN Harness ${VERSION} (internal development build)\n\nUsage:\n  tfvn                         Interactive terminal\n  tfvn run "request"           Execute a request\n  tfvn resume <session>        Resume persisted work\n  tfvn status <session>        Inspect progress\n  tfvn departments             Department profiles\n  tfvn doctor [--live]          Check tools and provider setup\n\nOptions:\n  --json                       Versioned JSON events\n  --repo <path>                Repository (default: current directory)\n  --state <path>               Local journal/artifact directory\n  --config <path>              Trusted user settings\n  --allow edit,execute         Explicit capabilities for this run\n  --snapshot head|working      Tracked source policy (default: head)\n  --include <path>             Select an untracked file (repeatable)\n  --cloud                      Submit authorized snapshot to configured cloud\n  --pr                         Publish a verified branch and draft GitHub PR\n  --mock                       Offline read-only demonstration\n  --help / --version\n`;
+const help = `TFVN Harness ${VERSION} (internal development build)\n\nUsage:\n  tfvn                         Interactive terminal\n  tfvn run "request"           Execute a request\n  tfvn resume <session>        Resume persisted work\n  tfvn status <session>        Inspect progress\n  tfvn tasks <session>         Inspect current delegated tasks\n  tfvn departments             Department profiles\n  tfvn doctor [--live]          Check tools and provider setup\n\nOptions:\n  --json                       Versioned JSON events\n  --repo <path>                Repository (default: current directory)\n  --state <path>               Local journal/artifact directory\n  --config <path>              Trusted user settings\n  --allow edit,execute         Explicit capabilities for this run\n  --snapshot head|working      Tracked source policy (default: head)\n  --include <path>             Select an untracked file (repeatable)\n  --cloud                      Submit authorized snapshot to configured cloud\n  --pr                         Publish a verified branch and draft GitHub PR\n  --mock                       Offline read-only demonstration\n  --help / --version\n`;
 async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
@@ -60,6 +61,7 @@ async function main() {
       "run",
       "resume",
       "status",
+      "tasks",
       "departments",
       "doctor",
     ].includes(command)
@@ -67,7 +69,7 @@ async function main() {
     throw new Error(`Unknown command ${command}`);
   if (
     (command === "run" && !positionals[1]) ||
-    (["resume", "status"].includes(command) && !positionals[1])
+    (["resume", "status", "tasks"].includes(command) && !positionals[1])
   )
     throw new Error(
       `${command} requires ${command === "run" ? "a request" : "a session ID"}`,
@@ -80,6 +82,17 @@ async function main() {
   const journal = new Journal(join(stateRoot, "sessions.sqlite"));
   let repository = resolve(values.repo ?? process.cwd());
   try {
+    if (command === "tasks") {
+      const id = positionals[1]!;
+      outputEvent(
+        {
+          ...oneEvent("tasks", delegationTaskProjection(journal, id)),
+          sessionId: id,
+        },
+        values.json ?? false,
+      );
+      return;
+    }
     if (command === "resume" || command === "status")
       repository = journal.session(positionals[1]!).repository;
     const config = await readConfig(repository, values.config);

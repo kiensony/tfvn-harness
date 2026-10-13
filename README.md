@@ -78,6 +78,7 @@ Use the [TypeScript](examples/typescript-api) or [Python](examples/python-api) f
 
 ```bash
 tfvn status <session> --json
+tfvn tasks <session> --json
 tfvn resume <session>
 tfvn run 'Fix pagination' --allow edit,execute --pr
 ```
@@ -85,6 +86,10 @@ tfvn run 'Fix pagination' --allow edit,execute --pr
 `--pr` explicitly requests branch publication and a draft GitHub PR through the host's `gh`/Git credentials. It checks the candidate, remote head and intended base. Retrying reconciles existing branches and PRs. Merging remains a human decision. Use a configured GitHub `origin` and an authenticated `gh` client.
 
 Local state defaults to `~/.local/state/tfvn`; use `--state` or `TFVN_STATE_DIR` to override. SQLite stores events, checkpoints, usage reservations and operation results. Artifact filenames are SHA-256 content addresses. An interrupted side effect with uncertain completion blocks replay until a human inspects the workspace; the harness does not guess that rerunning is harmless.
+
+`tfvn tasks <session>` and `/tasks` show the current run's journal-backed task status, owner, dependencies, waiting or blocking reason, token usage, cost and accepted revision. `--json` emits a schemaVersion 1 `tasks` event containing the versioned projection. Local inspection needs only the journal: no provider credentials, project configuration or edit/execute grants. Legacy runs show unknown status and unrecorded usage/revisions; a legacy graph or model response does not prove acceptance.
+
+New local coding runs use structured delegation by default. Each assignment names its acceptance criteria, deliverables, verification commands and allowed paths. Workers use isolated workspaces and return structured reports; verified handoffs carry changes, evidence, usage and revision identity to dependent workers. Acceptance requires controller verification and integration. Pause, cancellation or a terminal task failure stops new admissions and drains active workers, preserving accepted siblings. Resume retains frozen inputs and workspaces, skips accepted tasks and retries eligible interrupted work; failed or blocked tasks stop admissions until reconciled. Legacy checkpoints continue through their original workflow. Cloud execution currently retains the legacy workflow.
 
 Terminal controls: `/plan`, `/build`, `/test`, `/review`, `/team`, `/tasks`, `/diff`, `/context`, `/model`, `/budget`, `/permissions`, `/pause`, `/resume`, `/cancel`. `/model` lists assignments; `/budget` shows spending and limits; edit trusted settings between sessions to change them. `/permissions read,edit,execute` changes the current session's grants. Ctrl-C cancels active work, or exits when idle. `/context` expands detailed event traces. Messages sent during a run return through the coordinator, preserve existing work, and invalidate earlier requirements and evidence before delivery.
 

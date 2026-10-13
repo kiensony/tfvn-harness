@@ -3,12 +3,13 @@ import { Box, Text, useInput, useApp, render } from "ink";
 import { Controller } from "../../core/src/controller.js";
 import { dispatch } from "../../core/src/departments.js";
 import { git } from "../../core/src/workspace.js";
+import { delegationTaskProjection } from "../../core/src/delegation.js";
 import {
   capabilitySchema,
   type SessionEvent,
   type TaskResult,
 } from "../../core/src/contracts.js";
-import { describe, terminalText } from "./output.js";
+import { describe, terminalText, renderTasks } from "./output.js";
 export async function terminal(
   controller: Controller,
   sessionId: string,
@@ -129,12 +130,10 @@ function App({
       return;
     }
     if (command === "/tasks") {
-      const event = controller.options.journal
-        .events(sessionId)
-        .filter((e) => e.type === "task.graph")
-        .at(-1);
       print(
-        event ? JSON.stringify(event.payload, null, 2) : "No task graph yet.",
+        renderTasks(
+          delegationTaskProjection(controller.options.journal, sessionId),
+        ),
       );
       return;
     }
