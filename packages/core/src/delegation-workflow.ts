@@ -430,25 +430,68 @@ export async function integrateDelegation(o: {
   }
 }
 
+export interface RepairGroup {
+  department: string;
+  assignments: DelegationTaskRecord["assignment"][];
+  reviews: ReviewVerdict[];
+  integration: boolean;
+}
+
+/** Partition findings before constructing model input; ownership is not just a dispatch choice. */
+export function repairGroups(
+  records: DelegationTaskRecord[],
+  reviews: ReviewVerdict[],
+  ambiguous: boolean,
+  integrator: string,
+): RepairGroup[] {
+  const groups = new Map<string, RepairGroup>();
+  const groupFor = (department: string, integration = false) => {
+    let group = groups.get(department);
+    if (!group) {
+      group = { department, assignments: [], reviews: [], integration };
+      groups.set(department, group);
+    }
+    group.integration ||= integration;
+    return group;
+  };
+  if (ambiguous) groupFor(integrator, true);
+  for (const review of reviews) {
+    const findings = review.findings.filter((f) => f.blocking);
+    if (review.verdict !== "approved" && !findings.length)
+      groupFor(integrator, true).reviews.push(review);
+    for (const finding of findings) {
+      const owner = finding.file
+        ? records
+            .filter((r) => r.handoff?.changedPaths.includes(finding.file!))
+            .at(-1)
+        : undefined;
+      const group = groupFor(
+        owner?.assignment.department ?? integrator,
+        !owner,
+      );
+      if (
+        owner &&
+        !group.assignments.some((task) => task.id === owner.assignment.id)
+      )
+        group.assignments.push(owner.assignment);
+      let assignedReview = group.reviews.find((item) => item.id === review.id);
+      if (!assignedReview) {
+        assignedReview = { ...review, findings: [] };
+        group.reviews.push(assignedReview);
+      }
+      assignedReview.findings.push(finding);
+    }
+  }
+  return [...groups.values()];
+}
+
 export function repairOwners(
   records: DelegationTaskRecord[],
   reviews: ReviewVerdict[],
   ambiguous: boolean,
   integrator: string,
 ): string[] {
-  const owners = new Set<string>();
-  if (ambiguous) owners.add(integrator);
-  for (const review of reviews) {
-    const findings = review.findings.filter((f) => f.blocking);
-    if (review.verdict !== "approved" && !findings.length)
-      owners.add(integrator);
-    for (const finding of findings) {
-      const matches = finding.file
-        ? records.filter((r) => r.handoff?.changedPaths.includes(finding.file!))
-        : [];
-      const owner = matches.at(-1)?.assignment.department;
-      owners.add(owner ?? integrator);
-    }
-  }
-  return [...owners];
+  return repairGroups(records, reviews, ambiguous, integrator).map(
+    (group) => group.department,
+  );
 }

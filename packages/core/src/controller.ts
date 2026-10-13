@@ -47,7 +47,7 @@ import {
 import {
   executeDelegation,
   integrateDelegation,
-  repairOwners,
+  repairGroups,
   workerContract,
 } from "./delegation-workflow.js";
 
@@ -1104,21 +1104,52 @@ export class Controller {
               selected.capabilities.includes("edit")
                 ? s.route.owner
                 : "dev";
-            const owners =
+            const groups =
               s.executionVersion === 2
-                ? repairOwners(
+                ? repairGroups(
                     new DelegationTaskStore(j, sessionId, s.id).list(),
                     s.reviews,
                     s.checks.some((c) => c.status !== "passed") ||
                       !!s.conflicts?.length,
                     integrator,
                   )
-                : [...new Set(s.plan!.tasks.map((task) => task.department))];
+                : undefined;
+            const owners = groups
+              ? groups.map((group) => group.department)
+              : [...new Set(s.plan!.tasks.map((task) => task.department))];
             for (const department of owners) {
+              const group = groups?.find(
+                (group) => group.department === department,
+              );
+              const repairInput = group
+                ? {
+                    assignments: group.assignments,
+                    allowedPaths: group.integration
+                      ? ["."]
+                      : [
+                          ...new Set(
+                            group.assignments.flatMap(
+                              (task) => task.allowedPaths,
+                            ),
+                          ),
+                        ],
+                    checks: group.integration
+                      ? s.checks.filter((check) => check.status !== "passed")
+                      : [],
+                    reviews: group.reviews,
+                    conflicts: group.integration ? (s.conflicts ?? []) : [],
+                    approach: s.handoffs.escalation,
+                  }
+                : {
+                    checks: s.checks,
+                    reviews: s.reviews,
+                    conflicts: s.conflicts ?? [],
+                    approach: s.handoffs.escalation,
+                  };
               const output = await perform(
                 department,
                 `repair-${round}-${department}`,
-                `Repair the blocking findings without deleting independent acceptance checks.\n${request}\n${JSON.stringify({ checks: s.checks, reviews: s.reviews, conflicts: s.conflicts ?? [], approach: s.handoffs.escalation })}`,
+                `Repair the blocking findings without deleting independent acceptance checks.\n${request}\n${JSON.stringify(repairInput)}`,
                 s.workspace!.path,
                 s.executionVersion === 2 ? workerContract : "",
                 false,

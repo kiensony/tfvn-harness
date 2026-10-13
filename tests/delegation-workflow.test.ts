@@ -616,3 +616,111 @@ test("integration lease loss stops further mutation after conflict resolution", 
     "first",
   );
 });
+
+test("multiple repair owners receive only their findings and scoped assignments", async () => {
+  const plan = {
+    criteria,
+    tasks: [
+      task("a", [], ["sum.cjs"]),
+      { ...task("docs", [], ["notes.md"]), department: "docs" },
+    ],
+  };
+  const base = featureAdapter(plan, {
+    a: { "sum.cjs": "module.exports=(a,b)=>a+b;\n" },
+    docs: { "notes.md": "wrong notes" },
+  });
+  let reviewed = false;
+  const model: ModelAdapter = {
+    ...base,
+    async *stream(req): AsyncGenerator<ModelEvent> {
+      const prompt = String(req.messages[0]?.content);
+      if (
+        req.system.includes("ASSESSMENT CONTRACT") &&
+        req.system.includes("You are @review") &&
+        !reviewed
+      ) {
+        reviewed = true;
+        yield {
+          type: "text",
+          delta: JSON.stringify({
+            verdict: "changes_requested",
+            summary: "Fix both",
+            findings: [
+              {
+                id: "DEV-FINDING",
+                severity: "high",
+                blocking: true,
+                description: "Document the addition expression",
+                file: "sum.cjs",
+                evidence: ["sum.cjs"],
+              },
+              {
+                id: "DOCS-FINDING",
+                severity: "high",
+                blocking: true,
+                description: "Correct the notes",
+                file: "notes.md",
+                evidence: ["notes.md"],
+              },
+            ],
+          }),
+        };
+      } else if (prompt.startsWith("Repair the blocking")) {
+        const docs = req.system.includes("You are @docs");
+        assert.ok(prompt.includes(docs ? "DOCS-FINDING" : "DEV-FINDING"));
+        assert.equal(
+          prompt.includes(docs ? "DEV-FINDING" : "DOCS-FINDING"),
+          false,
+          "Unrelated finding leaked into repair prompt",
+        );
+        assert.ok(
+          prompt.includes('"allowedPaths"'),
+          "Repair must receive scoped assignment",
+        );
+        if (req.messages.at(-1)?.role !== "tool")
+          yield {
+            type: "tool_call",
+            call: {
+              id: "repair",
+              name: "write",
+              arguments: docs
+                ? { path: "notes.md", content: "Correct notes" }
+                : {
+                    path: "sum.cjs",
+                    content:
+                      "// Add both inputs.\nmodule.exports=(a,b)=>a+b;\n",
+                  },
+            },
+          };
+        else
+          yield {
+            type: "text",
+            delta: JSON.stringify({
+              outcome: "completed",
+              summary: "Repaired assigned finding",
+              blockers: [],
+            }),
+          };
+      } else {
+        yield* base.stream(req);
+        return;
+      }
+      yield {
+        type: "usage",
+        usage: { inputTokens: 1, outputTokens: 1, cost: 0.001 },
+      };
+      yield { type: "finish", reason: "stop" };
+    },
+  };
+  const f = await delegationFixture(model);
+  const result = await f.controller.execute(f.session.id, "Build correct sum");
+  assert.equal(result.status, "completed", result.summary);
+  assert.equal(
+    await readFile(join(result.workspace!, "notes.md"), "utf8"),
+    "Correct notes",
+  );
+  assert.match(
+    await readFile(join(result.workspace!, "sum.cjs"), "utf8"),
+    /Add both inputs/,
+  );
+});
