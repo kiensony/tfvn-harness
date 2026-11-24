@@ -42,6 +42,13 @@ import {
   baseDepartments,
 } from "./workflow-authoring.js";
 import { validateWorkflow, type FrozenWorkflow } from "./workflow-library.js";
+import { executeSkillCommand, skillArguments } from "./skill-commands.js";
+import type { SkillDefinition } from "./skills.js";
+import { resolvePrompts, type PromptSettings } from "./prompts.js";
+import {
+  executePromptCommand,
+  parsePromptArguments,
+} from "./prompt-commands.js";
 import {
   executeCustomStages,
   routeWorkflowFailure,
@@ -256,6 +263,10 @@ interface RunState {
   id: string;
   request: string;
   configDigest: string;
+  /** Effective guidance stays fixed for every task, including tasks started on resume. */
+  promptSnapshot?: PromptSettings;
+  skillSnapshot?: Record<string, SkillDefinition[]>;
+  skillVersions?: Record<string, string>;
   context: string;
   route?: RouteDecision;
   plan?: Plan | DelegationPlan;
@@ -285,6 +296,7 @@ interface RunState {
 export interface ControllerOptions {
   placement?: "local" | "cloud";
   libraryPath?: string;
+  trustedConfigPath?: string;
   /** Cloud workers explicitly retain the legacy engine for this release. */
   executionVersion?: 1 | 2;
   repository: string;
@@ -321,6 +333,10 @@ export class Controller {
       this.options.repository
     )
       throw new Error("Session belongs to another repository");
+    if (/^\s*\/prompt\b/.test(request))
+      return this.managePrompts(sessionId, request, opts.signal);
+    if (/^\s*\/skill\b/.test(request))
+      return this.manageSkills(sessionId, request, opts.signal);
     const workflowRun = /^\s*\/workflow\s+run\s+(\S+)\s+([\s\S]+)$/.exec(
       request,
     );
@@ -382,11 +398,79 @@ export class Controller {
       };
     if (selectedWorkflow)
       validateWorkflow(selectedWorkflow.definition, o.config.departments);
-    const configDigest = digest(
-      frozenDepartments
-        ? { ...o.config, personalDepartmentIds: undefined }
-        : o.config,
-    );
+    if (
+      o.placement === "cloud" &&
+      Object.values(o.config.departments).some(
+        (profile) => profile.skills?.length,
+      )
+    )
+      throw new Error("Assigned personal skills require local execution");
+    let skillSnapshot = opts.resume ? state?.skillSnapshot : undefined;
+    if (!skillSnapshot) {
+      const entries = await Promise.all(
+        Object.entries(o.config.departments)
+          .filter(([, profile]) => profile.skills !== undefined)
+          .map(
+            async ([id, profile]) =>
+              [id, await controllerLibrary(o).resolveSkills(profile)] as const,
+          ),
+      );
+      if (entries.length || !opts.resume || !state)
+        skillSnapshot = Object.fromEntries(entries);
+    }
+    const skillVersions = skillSnapshot
+      ? ((opts.resume ? state?.skillVersions : undefined) ??
+        Object.fromEntries(
+          Object.entries(o.config.departments).map(([id, profile]) => [
+            id,
+            profile.version,
+          ]),
+        ))
+      : undefined;
+    if (skillSnapshot) {
+      const profiles = Object.fromEntries(
+        Object.entries(o.config.departments).map(([id, profile]) => {
+          const { skills: _, ...rest } = profile;
+          return [
+            id,
+            {
+              ...rest,
+              version: skillVersions?.[id] ?? profile.version,
+              ...(Object.hasOwn(skillSnapshot!, id)
+                ? {
+                    skills: skillSnapshot![id]!.map((skill) => ({
+                      name: skill.name,
+                      revision: skill.revision,
+                    })),
+                  }
+                : {}),
+            },
+          ];
+        }),
+      );
+      const { departmentSkills: _, ...project } = o.config.project;
+      o = { ...o, config: { ...o.config, project, departments: profiles } };
+    }
+    const promptSnapshot =
+      opts.resume && state ? state.promptSnapshot : resolvePrompts(o.config);
+    // Legacy checkpoints retain their original config digest. New runs hash
+    // effective, frozen guidance instead of mutable source configuration layers.
+    let digestConfig = o.config;
+    if (promptSnapshot !== undefined) {
+      const { prompts: _trustedPrompts, ...rest } = o.config;
+      const { prompts: _projectPrompts, ...project } = o.config.project;
+      digestConfig = { ...rest, project };
+    }
+    const configDigest = digest({
+      ...digestConfig,
+      ...(promptSnapshot && Object.keys(promptSnapshot).length
+        ? { promptSnapshot }
+        : {}),
+      ...(frozenDepartments ? { personalDepartmentIds: undefined } : {}),
+      ...(skillSnapshot && Object.keys(skillSnapshot).length
+        ? { skillSnapshot }
+        : {}),
+    });
     if (
       opts.resume &&
       state?.configDigest !== undefined &&
@@ -443,6 +527,12 @@ export class Controller {
         id: randomUUID(),
         request,
         configDigest,
+        ...(promptSnapshot !== undefined
+          ? { promptSnapshot: structuredClone(promptSnapshot) }
+          : {}),
+        ...(skillSnapshot
+          ? { skillSnapshot: structuredClone(skillSnapshot), skillVersions }
+          : {}),
         context: await this.context(sessionId),
         round: 0,
         checks: [],
@@ -594,6 +684,7 @@ export class Controller {
         {
           secretPaths: o.config.project.secretPaths,
           readOnly,
+          skills: s.skillSnapshot?.[department],
           onCommand: (data) =>
             this.emit(sessionId, "command.started", {
               department,
@@ -606,6 +697,7 @@ export class Controller {
         journal: j,
         artifacts: o.artifacts,
         broker,
+        prompts: s.promptSnapshot ?? resolvePrompts(o.config),
         adapter: o.adapter(scoped),
         limits: {
           task: o.config.limits.taskDollars,
@@ -620,6 +712,7 @@ export class Controller {
         workspace,
         dependencies: delegated?.dependencies ?? [],
         requirements: task.requirements,
+        ...(scoped.skills?.length ? { skills: scoped.skills } : {}),
       });
       const result = await runtime.run(task, scoped, {
         signal: taskSignal,
@@ -1963,6 +2056,99 @@ export class Controller {
     } finally {
       this.options.journal.release(key, owner);
     }
+  }
+  private async managePrompts(
+    session: string,
+    request: string,
+    signal?: AbortSignal,
+  ): Promise<TaskResult> {
+    const o = this.options;
+    if (o.placement === "cloud")
+      throw new Error("Prompt settings management is local");
+    const owner = randomUUID();
+    if (!o.journal.acquire(`session:${session}`, owner))
+      throw new Error("Session is already running");
+    let summary: string,
+      status: TaskResult["status"] = "completed";
+    try {
+      signal?.throwIfAborted();
+      const command = await executePromptCommand(
+        {
+          repository: o.repository,
+          config: o.config,
+          trustedPath: o.trustedConfigPath,
+        },
+        parsePromptArguments(request.trim().replace(/^\/prompt\s*/, "")),
+      );
+      if (command.config) o.config = command.config;
+      summary = command.text;
+      this.emit(session, `prompt.${command.action}`, command.payload);
+    } catch (error) {
+      summary = error instanceof Error ? error.message : String(error);
+      status = signal?.aborted ? "cancelled" : "blocked";
+    } finally {
+      o.journal.release(`session:${session}`, owner);
+    }
+    const result: TaskResult = {
+      schemaVersion: 1,
+      id: owner,
+      status,
+      summary,
+      artifacts: [],
+      checks: [],
+      reviews: [],
+      usage: { inputTokens: 0, outputTokens: 0, cost: 0 },
+      blockers: status === "completed" ? [] : [summary],
+    };
+    // Settings inspection must not become task context or replace a run's result.
+    this.emit(session, "prompt.completed", result);
+    return result;
+  }
+  private async manageSkills(
+    session: string,
+    request: string,
+    signal?: AbortSignal,
+  ): Promise<TaskResult> {
+    const o = this.options;
+    if (o.placement === "cloud")
+      throw new Error("Skill library management is local");
+    const owner = randomUUID();
+    if (!o.journal.acquire(`session:${session}`, owner, 180000))
+      throw new Error("Session is already running");
+    let summary: string,
+      status: TaskResult["status"] = "completed";
+    try {
+      const base = baseDepartments(o);
+      const library = controllerLibrary(o);
+      const command = await executeSkillCommand(
+        library,
+        base,
+        skillArguments(request.trim().replace(/^\/skill\s*/, "")),
+        o.repository,
+        signal,
+      );
+      o.config.departments = await library.registry(base);
+      summary = command.text;
+      this.emit(session, `skill.${command.action}`, command.payload);
+    } catch (error) {
+      summary = error instanceof Error ? error.message : String(error);
+      status = signal?.aborted ? "cancelled" : "blocked";
+    } finally {
+      o.journal.release(`session:${session}`, owner);
+    }
+    const result: TaskResult = {
+      schemaVersion: 1,
+      id: owner,
+      status,
+      summary,
+      artifacts: [],
+      checks: [],
+      reviews: [],
+      usage: { inputTokens: 0, outputTokens: 0, cost: 0 },
+      blockers: status === "completed" ? [] : [summary],
+    };
+    this.emit(session, "run.completed", result);
+    return result;
   }
   private async context(session: string): Promise<string> {
     const o = this.options,

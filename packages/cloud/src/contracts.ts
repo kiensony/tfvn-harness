@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { snapshotSchema } from "./snapshot.js";
+import { promptSettingsSchema } from "../../core/src/prompts.js";
 import {
   type Capability,
   type SessionEvent,
@@ -13,6 +14,7 @@ export const submissionSchema = z
     repositoryKey: z.string().min(1).max(200),
     mode: z.enum(["read", "write"]),
     snapshot: snapshotSchema,
+    prompts: promptSettingsSchema.optional(),
   })
   .strict();
 export type Submission = z.infer<typeof submissionSchema>;

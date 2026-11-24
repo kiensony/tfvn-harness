@@ -62,7 +62,7 @@ export function describe(event: SessionEvent): string | undefined {
   if (event.type === "check.completed") return `  ${p.name}: ${p.status}`;
   if (event.type === "review.completed")
     return `  @${p.department}: ${p.verdict}`;
-  if (event.type === "run.completed")
+  if (event.type === "run.completed" || event.type === "prompt.completed")
     return `${p.status}: ${p.summary}${p.workspace ? "\nWorkspace: " + p.workspace : ""}${p.revision ? "\nRevision: " + p.revision : ""}`;
   if (event.type === "workflow.upgraded")
     return `Workflow expanded to ${p.workflow}`;

@@ -9,6 +9,8 @@ import {
 import { AgentRuntime, type AgentOutput } from "./runtime.js";
 import { ToolBroker, PermissionPolicy } from "./tools.js";
 import { digest } from "./artifacts.js";
+import type { SkillDefinition } from "./skills.js";
+import { resolvePrompts, type PromptSettings } from "./prompts.js";
 import {
   WorkflowLibrary,
   workflowProposalSchema,
@@ -24,7 +26,13 @@ interface DraftState {
   active: boolean;
   turns: { user: string; assistant: string }[];
   proposal?: WorkflowProposal;
-  pending?: { id: string; request: string; context: string };
+  pending?: {
+    id: string;
+    request: string;
+    context: string;
+    skills?: SkillDefinition[];
+    prompts?: PromptSettings;
+  };
   usageByTurn?: Record<string, Usage>;
   artifacts?: string[];
 }
@@ -171,7 +179,10 @@ export class WorkflowAuthoring {
               conversation: draft.turns,
               departments: o.config.departments,
               availableTools: library.tools,
+              availableSkills: await library.listSkills(),
             }),
+            skills: await library.resolveSkills(o.config.departments.planner!),
+            prompts: resolvePrompts(o.config),
           };
           save();
         }
@@ -180,17 +191,30 @@ export class WorkflowAuthoring {
           capabilities: ["read" as const],
           tools: ["files", "read", "search", "git_diff"],
         };
-        role.instructions += `\nWORKFLOW AUTHORING CONTRACT: Discuss and design only. Department mentions describe the draft; never launch workers. Return ONLY JSON matching ${JSON.stringify(z.toJSONSchema(responseSchema, { io: "input" }))}. Workflow name must be ${draft.name}. Gather stage responsibilities, pass conditions, models, tools, capabilities, failure routes and retry limits. Use $project as a check selector to stay reusable across repositories. A selected repair route defaults to two retries. Unknown choices belong in unresolved and in the message as questions. New departments require full profiles; never shadow a built-in or project profile. Include every stage, proposed department revision, and mandatory final verification in each complete proposal. Execution is local; operations prepare and validate, never deploy.`;
+        if (draft.pending.skills) {
+          delete role.skills;
+          if (draft.pending.skills.length)
+            role.skills = draft.pending.skills.map((skill) => ({
+              name: skill.name,
+              revision: skill.revision,
+            }));
+        }
+        role.instructions += `\nWORKFLOW AUTHORING CONTRACT: Discuss and design only. Department mentions describe the draft; never launch workers. Return ONLY JSON matching ${JSON.stringify(z.toJSONSchema(responseSchema, { io: "input" }))}. Workflow name must be ${draft.name}. Gather stage responsibilities, pass conditions, models, tools, capabilities, failure routes and retry limits. Use $project as a check selector to stay reusable across repositories. A selected repair route defaults to two retries. Unknown choices belong in unresolved and in the message as questions. New departments require full profiles; never shadow a built-in or project profile. Assign existing availableSkills by name in a department's skills array when requested; missing skills must be imported with /skill add before saving. Include every stage, proposed department revision, and mandatory final verification in each complete proposal. Execution is local; operations prepare and validate, never deploy.`;
         const runtime = new AgentRuntime({
           journal: j,
           artifacts: o.artifacts,
+          prompts: draft.pending.prompts ?? resolvePrompts(o.config),
           adapter: o.adapter(role),
           broker: new ToolBroker(
             o.repository,
             new PermissionPolicy(["read"]),
             o.artifacts,
             o.sandbox,
-            { readOnly: true, secretPaths: o.config.project.secretPaths },
+            {
+              readOnly: true,
+              secretPaths: o.config.project.secretPaths,
+              skills: draft.pending.skills,
+            },
           ),
           limits: {
             task: o.config.limits.taskDollars,

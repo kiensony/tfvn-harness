@@ -5,6 +5,12 @@ import { parse } from "yaml";
 import { z } from "zod";
 import { departments } from "./departments.js";
 import { WorkflowLibrary } from "./workflow-library.js";
+import { skillReferenceSchema } from "./skills.js";
+import {
+  promptSettingsSchema,
+  validatePromptDepartments,
+  type PromptSettings,
+} from "./prompts.js";
 import {
   modelSchema,
   capabilitySchema,
@@ -28,17 +34,22 @@ const customDepartmentSchema = z
     tools: z.array(z.string()),
     scope: z.enum(["read", "write"]),
     outputContract: z.string().min(1),
+    skills: z.array(skillReferenceSchema).max(16).optional(),
   })
   .strict();
 const projectSchema = z
   .object({
     schemaVersion: z.literal(1).default(1),
+    prompts: promptSettingsSchema.optional(),
     models: z.record(z.string(), z.string().min(1)).default({}),
     checks: z.array(checkSchema).default([]),
     testPaths: z.array(z.string()).default([]),
     secretPaths: z.array(z.string()).default([]),
     instructions: z.array(z.string()).default(["AGENTS.md"]),
     skills: z.array(z.string()).default([]),
+    departmentSkills: z
+      .record(z.string(), z.array(skillReferenceSchema).max(16))
+      .optional(),
     departments: z.array(customDepartmentSchema).default([]),
   })
   .strict();
@@ -54,6 +65,7 @@ const endpointSchema = z
 const trustedSchema = z
   .object({
     schemaVersion: z.literal(1).default(1),
+    prompts: promptSettingsSchema.optional(),
     providers: z.record(z.string(), endpointSchema).default({}),
     allowedOrigins: z.array(z.url()).default([]),
     cloud: z
@@ -96,10 +108,10 @@ export interface Config extends z.infer<typeof trustedSchema> {
   departments: Record<string, DepartmentSpec>;
   personalDepartmentIds?: string[];
 }
-export function loadConfig(input: {
-  project?: unknown;
-  trusted?: unknown;
-}): Config {
+export function loadConfig(
+  input: { project?: unknown; trusted?: unknown },
+  options: { deferPromptDepartmentValidation?: boolean } = {},
+): Config {
   const project = projectSchema.parse(input.project ?? {}),
     trusted = trustedSchema.parse(input.trusted ?? {});
   const registry = structuredClone(departments);
@@ -116,6 +128,15 @@ export function loadConfig(input: {
   for (const [name, model] of Object.entries(project.models)) {
     if (!registry[name]) throw new Error(`Unknown department ${name}`);
     registry[name].model.id = model;
+  }
+  for (const [name, skills] of Object.entries(project.departmentSkills ?? {})) {
+    if (!Object.hasOwn(registry, name))
+      throw new Error(`Unknown department ${name}`);
+    registry[name]!.skills = skills;
+  }
+  if (!options.deferPromptDepartmentValidation) {
+    validatePromptDepartments(trusted.prompts, registry);
+    validatePromptDepartments(project.prompts, registry);
   }
   const providers: Record<string, Endpoint> = {
     qwen: {
@@ -165,15 +186,32 @@ export async function readConfig(
   trustedPath = process.env.TFVN_CONFIG ??
     join(homedir(), ".config", "tfvn", "config.yaml"),
   libraryPath?: string | false,
+  options: { prompts?: PromptSettings } = {},
 ): Promise<Config> {
-  const config = loadConfig({
-    project: await yamlFile(join(repository, ".tfvn", "config.yaml")),
-    trusted: await yamlFile(trustedPath),
-  });
-  if (libraryPath === false) return config;
+  const config = loadConfig(
+    {
+      project: await yamlFile(join(repository, ".tfvn", "config.yaml")),
+      trusted: await yamlFile(trustedPath),
+    },
+    {
+      deferPromptDepartmentValidation:
+        libraryPath !== false || options.prompts !== undefined,
+    },
+  );
+  if (options.prompts !== undefined) {
+    config.prompts = promptSettingsSchema.parse(options.prompts);
+    delete config.project.prompts;
+  }
+  if (libraryPath === false) {
+    if (options.prompts !== undefined)
+      validatePromptDepartments(config.prompts, config.departments);
+    return config;
+  }
   const registry = await new WorkflowLibrary(libraryPath).registry(
     config.departments,
   );
+  validatePromptDepartments(config.prompts, registry);
+  validatePromptDepartments(config.project.prompts, registry);
   const personalDepartmentIds = Object.keys(registry).filter(
     (id) => !Object.hasOwn(config.departments, id),
   );

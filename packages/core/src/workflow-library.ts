@@ -8,6 +8,15 @@ import {
   capabilitySchema,
   type DepartmentSpec,
 } from "./contracts.js";
+import {
+  importSkill,
+  skillDefinitionSchema,
+  skillReferenceSchema,
+  skillName,
+  type SkillDefinition,
+  type SkillImportOptions,
+  type SkillReference,
+} from "./skills.js";
 
 const id = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/);
 const text = z.string().trim().min(1);
@@ -76,6 +85,7 @@ export const personalDepartmentSchema = z
     tools: z.array(text),
     scope: z.enum(["read", "write"]),
     outputContract: text,
+    skills: z.array(skillReferenceSchema).max(16).optional(),
   })
   .strict();
 export const workflowProposalSchema = z
@@ -96,6 +106,10 @@ const catalogSchema = z
     schemaVersion: z.literal(1),
     workflows: z.record(id, z.array(workflowDefinitionSchema)),
     departments: z.record(id, z.array(personalDepartmentSchema)),
+    skills: z.record(id, z.array(skillDefinitionSchema)).default({}),
+    skillAssignments: z
+      .record(id, z.array(skillReferenceSchema).max(16))
+      .default({}),
   })
   .strict();
 type Catalog = z.infer<typeof catalogSchema>;
@@ -108,6 +122,7 @@ export const builtinToolNames = [
   "remove",
   "shell",
   "git_diff",
+  "skill_read",
 ];
 export const defaultLibraryPath = () =>
   join(homedir(), ".config", "tfvn", "library");
@@ -170,9 +185,124 @@ export class WorkflowLibrary {
       );
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === "ENOENT")
-        return { schemaVersion: 1, workflows: {}, departments: {} };
+        return {
+          schemaVersion: 1,
+          workflows: {},
+          departments: {},
+          skills: {},
+          skillAssignments: {},
+        };
       throw error;
     }
+  }
+  private skill(catalog: Catalog, ref: SkillReference): SkillDefinition {
+    const name = skillName(ref);
+    const revisions = Object.hasOwn(catalog.skills, name)
+      ? catalog.skills[name]
+      : undefined;
+    const skill =
+      typeof ref === "string"
+        ? revisions?.at(-1)
+        : revisions?.find((s) => s.revision === ref.revision);
+    if (!skill)
+      throw new Error(
+        `Unknown skill: ${name}${typeof ref === "string" ? "" : ` revision ${ref.revision}`}`,
+      );
+    return skill;
+  }
+  private pinSkills(
+    catalog: Catalog,
+    refs: SkillReference[],
+  ): { name: string; revision: number }[] {
+    if (refs.length > 16)
+      throw new Error("A department can have at most 16 skills");
+    const names = new Set<string>();
+    return refs.map((ref) => {
+      const skill = this.skill(catalog, skillReferenceSchema.parse(ref));
+      if (names.has(skill.name))
+        throw new Error(`Duplicate skill: ${skill.name}`);
+      names.add(skill.name);
+      return { name: skill.name, revision: skill.revision };
+    });
+  }
+  async addSkill(source: string, options: SkillImportOptions = {}) {
+    const imported = await importSkill(source, options);
+    return this.update((catalog) => {
+      if (!Object.hasOwn(catalog.skills, imported.name))
+        catalog.skills[imported.name] = [];
+      const revisions = catalog.skills[imported.name]!;
+      const skill = { ...imported, revision: revisions.length + 1 };
+      revisions.push(skill);
+      return skill;
+    });
+  }
+  async listSkills() {
+    return Object.values((await this.read()).skills)
+      .flatMap((revisions) => {
+        const skill = revisions.at(-1);
+        return skill
+          ? [
+              {
+                name: skill.name,
+                revision: skill.revision,
+                description: skill.description,
+                source: skill.source,
+              },
+            ]
+          : [];
+      })
+      .sort((a, b) => a.name.localeCompare(b.name));
+  }
+  async loadSkill(name: string, revision?: number) {
+    return this.skill(
+      await this.read(),
+      skillReferenceSchema.parse(revision ? { name, revision } : name),
+    );
+  }
+  async resolveSkills(profile: DepartmentSpec): Promise<SkillDefinition[]> {
+    if (!profile.skills?.length) return [];
+    const catalog = await this.read();
+    return this.pinSkills(catalog, profile.skills).map((ref) =>
+      this.skill(catalog, ref),
+    );
+  }
+  async assignSkills(
+    department: string,
+    names: string[],
+    base: Record<string, DepartmentSpec>,
+    remove = false,
+  ) {
+    id.parse(department);
+    if (!names.length) throw new Error("At least one skill name is required");
+    names.forEach((name) => id.parse(name));
+    return this.update((catalog) => {
+      const personal = Object.hasOwn(catalog.departments, department)
+        ? catalog.departments[department]?.at(-1)
+        : undefined;
+      if (personal && Object.hasOwn(base, department))
+        throw new Error(`Personal department collision: ${department}`);
+      const profile =
+        personal ??
+        (Object.hasOwn(base, department) ? base[department] : undefined);
+      if (!profile) throw new Error(`Unknown department: ${department}`);
+      const current = personal
+        ? (personal.skills ?? [])
+        : (catalog.skillAssignments[department] ?? profile.skills ?? []);
+      const retained = current.filter((ref) => !names.includes(skillName(ref)));
+      const skills = this.pinSkills(
+        catalog,
+        remove ? retained : [...retained, ...new Set(names)],
+      );
+      if (personal) {
+        const revisions = catalog.departments[department]!;
+        revisions.push({
+          ...personal,
+          version: String(revisions.length + 1),
+          skills,
+        });
+      } else catalog.skillAssignments[department] = skills;
+      return { department, skills };
+    });
   }
   async list() {
     const catalog = await this.read();
@@ -189,6 +319,8 @@ export class WorkflowLibrary {
       const profile = revisions.at(-1);
       if (profile) registry[name] = profile;
     }
+    for (const [name, skills] of Object.entries(catalog.skillAssignments))
+      if (Object.hasOwn(registry, name)) registry[name]!.skills = skills;
     return registry;
   }
   private frozen(
@@ -243,18 +375,7 @@ export class WorkflowLibrary {
     const proposal = workflowProposalSchema.parse(raw);
     if (proposal.unresolved.length)
       throw new Error(`Unresolved choices: ${proposal.unresolved.join("; ")}`);
-    await mkdir(this.root, { recursive: true, mode: 0o700 });
-    const lock = join(this.root, ".save-lock");
-    try {
-      await writeFile(lock, String(process.pid), { flag: "wx", mode: 0o600 });
-    } catch {
-      throw new Error(
-        "Library save is locked; finish or reconcile the previous save",
-      );
-    }
-    const temporary = join(this.root, `.catalog-${randomUUID()}.json`);
-    try {
-      const catalog = await this.read();
+    return this.update((catalog) => {
       const proposed = new Set<string>();
       for (const profile of proposal.departments) {
         if (Object.hasOwn(base, profile.id) || proposed.has(profile.id))
@@ -270,7 +391,13 @@ export class WorkflowLibrary {
           if (!this.tools.includes(tool))
             throw new Error(`Unavailable tool: ${tool}`);
         const revisions = (catalog.departments[profile.id] ??= []);
-        revisions.push({ ...profile, version: String(revisions.length + 1) });
+        revisions.push({
+          ...profile,
+          version: String(revisions.length + 1),
+          ...(profile.skills
+            ? { skills: this.pinSkills(catalog, profile.skills) }
+            : {}),
+        });
       }
       const revisions = (catalog.workflows[proposal.workflow.name] ??= []);
       const definition: WorkflowDefinition = {
@@ -289,12 +416,29 @@ export class WorkflowLibrary {
         }
       const frozen = this.frozen(catalog, definition, base);
       revisions.push(frozen.definition);
+      return frozen;
+    });
+  }
+  private async update<T>(change: (catalog: Catalog) => T): Promise<T> {
+    await mkdir(this.root, { recursive: true, mode: 0o700 });
+    const lock = join(this.root, ".save-lock");
+    try {
+      await writeFile(lock, String(process.pid), { flag: "wx", mode: 0o600 });
+    } catch {
+      throw new Error(
+        "Library save is locked; finish or reconcile the previous save",
+      );
+    }
+    const temporary = join(this.root, `.catalog-${randomUUID()}.json`);
+    try {
+      const catalog = await this.read();
+      const result = change(catalog);
       await writeFile(temporary, JSON.stringify(catalog, null, 2) + "\n", {
         flag: "wx",
         mode: 0o600,
       });
       await rename(temporary, join(this.root, "catalog.json"));
-      return frozen;
+      return result;
     } finally {
       await unlink(temporary).catch(() => {});
       await unlink(lock);

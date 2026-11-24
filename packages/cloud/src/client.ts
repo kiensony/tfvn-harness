@@ -15,6 +15,7 @@ import {
 import { digest, ArtifactStore } from "../../core/src/artifacts.js";
 import { exportSnapshot } from "./snapshot.js";
 import { type Submission } from "./contracts.js";
+import { resolvePrompts } from "../../core/src/prompts.js";
 export class CloudClient {
   constructor(
     readonly url: string,
@@ -148,6 +149,7 @@ export async function runCloud(options: {
           repositoryKey: digest(o.repository),
           mode: o.grants.includes("edit") ? "write" : "read",
           snapshot: await exportSnapshot(o.repository, snapshot),
+          prompts: resolvePrompts(o.config),
         },
       };
       o.journal.saveCheckpoint(o.session.id, "cloudSubmission", submission);

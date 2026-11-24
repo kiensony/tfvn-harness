@@ -256,6 +256,10 @@ test("cloud API rejects workflow authoring, selection and steering before dispat
     "/workflow plan release",
     "/workflow run release Fix sum",
     "/workflow save",
+    "/skill add https://example.com/skills.git",
+    "/skill assign dev testing",
+    "/prompt show",
+    "/prompt set master instructions",
   ]) {
     await assert.rejects(
       api.submit(actor, request, { ...submission, request }),
@@ -266,6 +270,10 @@ test("cloud API rejects workflow authoring, selection and steering before dispat
   await assert.rejects(
     api.steer(actor, run.id, "/workflow plan release"),
     /workflow.*local|cloud.*workflow/i,
+  );
+  await assert.rejects(
+    api.steer(actor, run.id, "/prompt reset master"),
+    /prompt.*local/i,
   );
   assert.equal(
     (await api.store.events(actor.id, run.id, 0)).filter(

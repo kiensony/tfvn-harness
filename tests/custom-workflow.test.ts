@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtemp, readFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { WorkflowLibrary } from "../packages/core/src/workflow-library.js";
@@ -148,6 +148,46 @@ async function setup(options: Parameters<typeof scripted>[0] = {}) {
   );
   return { ...f, workflow, library };
 }
+test("assigned skills reach custom workflow writers and read-only validators", async () => {
+  const f = await setup();
+  const source = join(f.library.root, "SKILL.md");
+  await writeFile(
+    source,
+    "---\nname: arithmetic\ndescription: Arithmetic guidance\n---\nCheck sum boundaries carefully.\n",
+  );
+  await f.library.addSkill(source);
+  await f.library.assignSkills("dev", ["arithmetic"], departments);
+  await f.library.assignSkills("security_auditor", ["arithmetic"], departments);
+  const workflow = await f.library.save(
+    { workflow: workflowDraft(), departments: [], unresolved: [] },
+    departments,
+  );
+  f.controller.options.libraryPath = f.library.root;
+  f.controller.options.config.departments =
+    await f.library.registry(departments);
+  f.controller.options.config.personalDepartmentIds = ["security_auditor"];
+  const adapter = scripted();
+  const received = new Set<string>();
+  f.controller.options.adapter = (role) => ({
+    ...adapter,
+    async *stream(req) {
+      if (role.id === "dev" || role.id === "security_auditor") {
+        assert.match(req.system, /Check sum boundaries carefully/);
+        assert.ok(req.tools.some((tool) => tool.name === "skill_read"));
+        if (role.id === "security_auditor")
+          assert.ok(!req.tools.some((tool) => tool.name === "write"));
+        received.add(role.id);
+      } else assert.ok(!req.system.includes("Check sum boundaries carefully"));
+      yield* adapter.stream(req);
+    },
+  });
+  const result = await f.controller.execute(f.session.id, "Fix sum", {
+    workflow,
+  });
+  assert.equal(result.status, "completed", result.summary);
+  assert.deepEqual([...received].sort(), ["dev", "security_auditor"]);
+  f.journal.close();
+});
 test("custom workflow gates a shared candidate, then completes mandatory final review", async () => {
   const f = await setup({ forbiddenEdit: true });
   const result = await f.controller.execute(f.session.id, "Fix sum", {

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import type { SkillReference } from "./skills.js";
 
 export const VERSION = "0.1.0-dev.1";
 export const providerSchema = z.enum(["qwen", "openai", "anthropic", "mock"]);
@@ -38,6 +39,7 @@ export interface DepartmentSpec {
   tools: string[];
   scope: "read" | "write";
   outputContract: string;
+  skills?: SkillReference[];
 }
 export const routeSchema = z
   .object({

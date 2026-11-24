@@ -20,9 +20,18 @@ departments:
     tools: [files, read, search, git_diff]
     scope: read
     outputContract: summary
+    skills: [accessibility]
 ```
 
 Run `tfvn run '@accessibility inspect the settings page'`. To change a built-in model ID, use `models: {dev: qwen3.8-27b}`. Provider endpoint and pricing changes belong in trusted user settings, never project settings.
+
+The optional `skills` list refers to skills previously imported with `tfvn skill add <local-path|https-repository-url>`. Omit it when no skills are assigned. Built-in departments can use `departmentSkills: {dev: [accessibility]}` in project settings, or `tfvn skill assign dev accessibility` in the personal library. A string selects the latest revision at run start; `{name: accessibility, revision: 1}` pins a revision. Each run freezes the full skill bundle, and the runtime supplies its instructions plus a read-only `skill_read` tool for bundled files. This does not change the department's other tools or permissions. Workflow planning can assign already imported skills to proposed personal profiles.
+
+## Customize prompts
+
+Both trusted user settings and project settings accept `prompts.master` and `prompts.departments.<id>` strings. Project entries override personal entries independently; empty strings disable inherited guidance. Use `tfvn prompt show`, `set <target> <text>`, or `reset <target>` (also `/prompt` in the terminal), with `--project` for project settings and `--file <path>` for multiline input. Targets are `master` or any registered department, with an optional `@` prefix. See [the configuration examples](../README.md#customize-agent-behavior).
+
+For embedding, `resolvePrompts(config)` from `core/src/prompts.ts` produces effective guidance. `Controller` captures it for each run and supplies it to every `AgentRuntime`, including delegated workers and reviewers. `AgentRuntime` also accepts effective `prompts` in its constructor options. Customization is included in checkpoint identity and leaves capabilities, tools, output contracts, and required verification under controller authority. Saved workflow department revisions retain their base instructions; guidance is selected when a workflow runs. Workflow authoring freezes guidance per pending turn. Older checkpoints retain their original digest behavior.
 
 ## Add a provider
 

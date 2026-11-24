@@ -14,7 +14,8 @@ import {
   type ModelRequest,
 } from "../packages/core/src/model.js";
 import { type TaskSpec } from "../packages/core/src/contracts.js";
-async function setup(adapter: ModelAdapter) {
+import type { SkillDefinition } from "../packages/core/src/skills.js";
+async function setup(adapter: ModelAdapter, skills?: SkillDefinition[]) {
   const root = await mkdtemp(join(tmpdir(), "tfvn-runtime-"));
   const journal = new Journal(":memory:"),
     session = journal.createSession(root);
@@ -23,6 +24,8 @@ async function setup(adapter: ModelAdapter) {
     root,
     new PermissionPolicy(["read", "edit"]),
     artifacts,
+    undefined,
+    { skills },
   );
   const runtime = new AgentRuntime({
     journal,
@@ -68,6 +71,165 @@ const use = {
   type: "usage" as const,
   usage: { inputTokens: 1, outputTokens: 1, cost: 0.01 },
 };
+const assignedSkill: SkillDefinition = {
+  schemaVersion: 1,
+  name: "audit",
+  revision: 1,
+  description: "Audit guidance",
+  instructions: "Inspect focus order. Never infer approval.",
+  files: { "references/check.md": "Check keyboard navigation." },
+  source: { kind: "local", location: "fixture" },
+};
+test("runtime supplies assigned skill content and reads bundled references without granting editing", async () => {
+  const requests: ModelRequest[] = [];
+  const script = scripted([
+    [
+      {
+        type: "tool_call",
+        call: {
+          id: "reference",
+          name: "skill_read",
+          arguments: { skill: "audit", path: "references/check.md" },
+        },
+      },
+      use,
+      { type: "finish", reason: "tool_calls" },
+    ],
+    [
+      {
+        type: "tool_call",
+        call: {
+          id: "forbidden",
+          name: "write",
+          arguments: { path: "unauthorized.txt", content: "bad" },
+        },
+      },
+      use,
+      { type: "finish", reason: "tool_calls" },
+    ],
+    [
+      { type: "text", delta: "Inspected" },
+      use,
+      { type: "finish", reason: "stop" },
+    ],
+  ]);
+  const adapter = {
+    ...script,
+    async *stream(req: ModelRequest) {
+      requests.push({
+        ...req,
+        messages: structuredClone(req.messages),
+        tools: structuredClone(req.tools),
+      });
+      yield* script.stream(req);
+    },
+  };
+  const { runtime, task, root, journal } = await setup(adapter, [
+    assignedSkill,
+  ]);
+  const result = await runtime.run(task, {
+    ...departments.review!,
+    skills: [{ name: "audit", revision: 1 }],
+  });
+  assert.equal(result.text, "Inspected");
+  assert.match(requests[0]!.system, /Inspect focus order/);
+  assert.ok(requests[0]!.tools.some((tool) => tool.name === "skill_read"));
+  assert.ok(!requests[0]!.tools.some((tool) => tool.name === "write"));
+  assert.ok(
+    requests[1]!.messages.some(
+      (message) =>
+        message.role === "tool" &&
+        message.content.includes("Check keyboard navigation"),
+    ),
+  );
+  await assert.rejects(readFile(join(root, "unauthorized.txt")));
+  await assert.rejects(
+    runtime.options.broker.execute(
+      {
+        id: "other",
+        name: "skill_read",
+        arguments: { skill: "unassigned", path: "references/check.md" },
+      },
+      ["read"],
+    ),
+    /assigned|Unknown/i,
+  );
+  await assert.rejects(
+    runtime.options.broker.execute(
+      {
+        id: "escape",
+        name: "skill_read",
+        arguments: { skill: "audit", path: "../outside" },
+      },
+      ["read"],
+    ),
+    /path/i,
+  );
+  journal.close();
+});
+
+test("agent checkpoints reject changed skill content", async () => {
+  const { runtime, task, journal } = await setup(
+    scripted([
+      [
+        { type: "text", delta: "Done" },
+        use,
+        { type: "finish", reason: "stop" },
+      ],
+    ]),
+    [structuredClone(assignedSkill)],
+  );
+  await runtime.run(task, departments.dev!);
+  runtime.options.broker.options.skills![0]!.instructions = "Changed";
+  await assert.rejects(
+    runtime.run(task, departments.dev!),
+    /Checkpoint task changed/,
+  );
+  journal.close();
+});
+test("skill references paginate long lines without losing middle or Unicode content", async () => {
+  const content = "😀".repeat(15000) + "MIDDLE EVIDENCE" + "\t".repeat(30000);
+  const { broker, journal } = await setup(scripted([]), [
+    { ...assignedSkill, files: { "long.txt": content } },
+  ]);
+  let offset = 0;
+  let reconstructed = "";
+  for (let page = 0; page < 30; page++) {
+    const result = await broker.execute(
+      {
+        id: `page-${page}`,
+        name: "skill_read",
+        arguments: { skill: "audit", path: "long.txt", offset },
+      },
+      ["read"],
+    );
+    assert.ok(!result.content.includes("bytes omitted"));
+    const chunk = JSON.parse(result.content);
+    assert.equal(chunk.offset, offset);
+    assert.equal(chunk.totalCharacters, content.length);
+    reconstructed += chunk.content;
+    if (chunk.nextOffset === null) break;
+    assert.ok(chunk.nextOffset > offset);
+    offset = chunk.nextOffset;
+  }
+  assert.equal(reconstructed, content);
+  await assert.rejects(
+    broker.execute(
+      {
+        id: "invalid",
+        name: "skill_read",
+        arguments: {
+          skill: "audit",
+          path: "long.txt",
+          offset: content.length + 1,
+        },
+      },
+      ["read"],
+    ),
+    /offset/i,
+  );
+  journal.close();
+});
 test("runtime executes complete tool calls and recovers without repeating completed effects", async () => {
   const adapter = scripted([
     [

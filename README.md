@@ -91,7 +91,72 @@ Local state defaults to `~/.local/state/tfvn`; use `--state` or `TFVN_STATE_DIR`
 
 New local coding runs use structured delegation by default. Each assignment names its acceptance criteria, deliverables, verification commands and allowed paths. Workers use isolated workspaces and return structured reports; verified handoffs carry changes, evidence, usage and revision identity to dependent workers. Acceptance requires controller verification and integration. Pause, cancellation or a terminal task failure stops new admissions and drains active workers, preserving accepted siblings. Resume retains frozen inputs and workspaces, skips accepted tasks and retries eligible interrupted work; failed or blocked tasks stop admissions until reconciled. Legacy checkpoints continue through their original workflow. Cloud execution currently retains the legacy workflow.
 
-Terminal controls: `/plan`, `/build`, `/test`, `/review`, `/workflow`, `/team`, `/tasks`, `/diff`, `/context`, `/model`, `/budget`, `/permissions`, `/pause`, `/resume`, `/cancel`. `/model` lists assignments; `/budget` shows spending and limits; edit trusted settings between sessions to change them. `/permissions read,edit,execute` changes the current session's grants. Ctrl-C cancels active work, or exits when idle. `/context` expands detailed event traces. Messages sent during an ordinary run return through the coordinator, preserve existing work, and invalidate earlier requirements and evidence before delivery.
+Terminal controls: `/plan`, `/build`, `/test`, `/review`, `/workflow`, `/skill`, `/prompt`, `/team`, `/tasks`, `/diff`, `/context`, `/model`, `/budget`, `/permissions`, `/pause`, `/resume`, `/cancel`. `/model` lists assignments; `/budget` shows spending and limits; edit trusted settings between sessions to change them. `/permissions read,edit,execute` changes the current session's grants. Ctrl-C cancels active work, or exits when idle. `/context` expands detailed event traces. Messages sent during an ordinary run return through the coordinator, preserve existing work, and invalidate earlier requirements and evidence before delivery.
+
+Type `/` to see command suggestions, then keep typing to filter them. Use ↑/↓ to select, Tab to complete, and Esc to dismiss; Enter submits the current input. Autocomplete also suggests subcommands for `/workflow`, `/skill`, and `/prompt`. For example, `/prom` + Tab becomes `/prompt `, then `s` offers `show` and `set`.
+
+## Customize agent behavior
+
+Set a master prompt for all departments and extra instructions for individual agents. Personal defaults live in `~/.config/tfvn/config.yaml` (or `--config` / `TFVN_CONFIG`). Project `.tfvn/config.yaml` accepts the same `prompts` section and overrides individual personal entries:
+
+```yaml
+prompts:
+  master: |
+    Use concise explanations. State assumptions and cite relevant files.
+  departments:
+    dev: |
+      Prefer small changes that follow existing project conventions.
+    review: |
+      Lead with reproducible correctness issues, ordered by severity.
+```
+
+Manage these settings without opening the YAML file:
+
+```bash
+tfvn prompt show
+tfvn prompt show dev
+tfvn prompt set master "Be concise and explain tradeoffs."
+tfvn prompt set @dev "Follow the existing naming conventions." --project
+tfvn prompt set master --file ./agent-instructions.txt --project
+tfvn prompt reset dev --project
+```
+
+Use the same commands in the terminal, for example `/prompt set master "Answer in Vietnamese."` or `/prompt show dev`. `show` displays effective guidance, its source, and the department's base role. Quote inline text; `--file` reads multiline UTF-8 text relative to the repository. Commands edit personal settings by default; `--project` selects project settings. Existing YAML comments and unrelated settings are preserved. No model credentials or inference are needed.
+
+Project overrides apply per entry: overriding `dev` preserves other personal department prompts. An empty string (`tfvn prompt set master "" --project`) disables an inherited prompt; `reset` removes the selected layer's entry and restores inheritance. Built-in, project, and personal departments accept guidance. If a custom department is named `master`, address it as `@master`; bare `master` always selects the shared prompt. Master prompts support up to 32,000 characters; each department prompt supports up to 16,000.
+
+Guidance supplements department roles, skills, and task instructions. It does not grant tools, change permissions, or bypass verification. Command changes apply to new runs; restart an open terminal session after editing YAML directly. Resumed runs retain their original prompts, and interrupted workflow-planning turns retain theirs until the next turn. Cloud submissions carry the effective prompt text, so remote agents use the same customization. Prompt-management commands run locally.
+
+## Department skills
+
+Import reusable instructions from a local `SKILL.md` file, a folder containing `SKILL.md`, or a Git repository. Skills live alongside workflows in `~/.config/tfvn/library`; `--library <path>` selects another library. A skill needs YAML frontmatter and instructions:
+
+```markdown
+---
+name: accessibility
+description: Check keyboard navigation, focus order and accessible names
+---
+Inspect the changed UI. Report reproducible accessibility findings with file references.
+```
+
+```bash
+tfvn skill add ./skills/accessibility
+tfvn skill add https://github.com/example/skills.git --path skills/accessibility --ref v1
+tfvn skill list
+tfvn skill show accessibility
+tfvn skill assign dev accessibility
+tfvn skill assign review accessibility
+tfvn departments
+tfvn skill unassign dev accessibility
+```
+
+Use the same commands inside the terminal with `/skill`, for example `/skill assign @dev accessibility`. `/team` shows each department's assigned skills. Importing or assigning a skill does not launch an agent and needs no model credentials. `--git` explicitly imports a Git repository, including an absolute local repository path; HTTPS URLs are recognized automatically. Git imports support a branch or tag through `--ref` and record the resolved commit. Repositories containing several skills require one import per skill subdirectory.
+
+Reimporting creates an immutable revision. Run `skill assign` again to select the newest revision for that department; existing assignments stay pinned until changed. `skill show <name> <revision>` inspects an older revision. Built-in, project and personal departments support assignments. Saved workflow revisions retain the skills pinned to their personal department revisions. Each execution freezes skill contents, so updating the library affects future runs and does not change resumed work.
+
+Folder imports include supporting UTF-8 files, which the assigned agent can inspect through the read-only `skill_read` tool. Importing never checks out Git files or runs hooks, filters or scripts. Symlinks, submodules, binary files and oversized bundles are rejected; credential paths are excluded. A bundle may contain up to 100 files, 1 MB per file and 4 MB total, with up to 64,000 characters of primary instructions. Skills provide guidance within existing department scope and run permissions; metadata such as `allowed-tools` does not grant capabilities. Personal skills currently execute locally and are not uploaded to cloud workers.
+
+Project `.tfvn/config.yaml` can assign imported skills using `departmentSkills: {dev: [accessibility]}` or a custom department's `skills: [accessibility]` field. Names resolve to the latest imported revision when a new run starts; `{name: accessibility, revision: 1}` pins a revision. Personal assignments made with `skill assign` override project assignments for that department. The existing top-level `skills` list continues to load shared repository instruction files.
 
 ## Reusable personal workflows
 

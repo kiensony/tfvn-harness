@@ -9,6 +9,8 @@ import { ArtifactStore } from "../../core/src/artifacts.js";
 import { networkTools } from "../../core/src/network.js";
 import { Controller } from "../../core/src/controller.js";
 import { WorkflowLibrary } from "../../core/src/workflow-library.js";
+import { executeSkillCommand } from "../../core/src/skill-commands.js";
+import { executePromptCommand } from "../../core/src/prompt-commands.js";
 import { DockerSandbox } from "../../core/src/sandbox.js";
 import { adapterFor, MockAdapter } from "../../providers/src/index.js";
 import {
@@ -19,7 +21,7 @@ import {
 import { runProcess } from "../../core/src/process.js";
 import { publishDraft } from "../../core/src/publication.js";
 import { outputEvent, oneEvent, terminalText } from "./output.js";
-const help = `TFVN Harness ${VERSION} (internal development build)\n\nUsage:\n  tfvn                         Interactive terminal\n  tfvn run "request"           Execute a request\n  tfvn resume <session>        Resume persisted work\n  tfvn status <session>        Inspect progress\n  tfvn tasks <session>         Inspect current delegated tasks\n  tfvn workflow plan <name>    Plan or revise a reusable workflow\n  tfvn workflow save           Save a preview (--session <id>)\n  tfvn workflow list           List personal workflows\n  tfvn workflow show <name>    Inspect a saved workflow\n  tfvn workflow run <name> <request>  Run a saved workflow\n  tfvn departments             Department profiles\n  tfvn doctor [--live]          Check tools and provider setup\n\nOptions:\n  --json                       Versioned JSON events\n  --repo <path>                Repository (default: current directory)\n  --state <path>               Local journal/artifact directory\n  --config <path>              Trusted user settings\n  --library <path>             Personal workflow/department library\n  --workflow <name>            Select a saved workflow for run\n  --session <id>               Continue a planning conversation\n  --allow edit,execute         Explicit capabilities for this run\n  --snapshot head|working      Tracked source policy (default: head)\n  --include <path>             Select an untracked file (repeatable)\n  --cloud                      Submit authorized snapshot to configured cloud\n  --pr                         Publish a verified branch and draft GitHub PR\n  --mock                       Offline read-only demonstration\n  --help / --version\n`;
+const help = `TFVN Harness ${VERSION} (internal development build)\n\nUsage:\n  tfvn                         Interactive terminal\n  tfvn run "request"           Execute a request\n  tfvn resume <session>        Resume persisted work\n  tfvn status <session>        Inspect progress\n  tfvn tasks <session>         Inspect current delegated tasks\n  tfvn workflow plan <name>    Plan or revise a reusable workflow\n  tfvn workflow save           Save a preview (--session <id>)\n  tfvn workflow list           List personal workflows\n  tfvn workflow show <name>    Inspect a saved workflow\n  tfvn workflow run <name> <request>  Run a saved workflow\n  tfvn skill add <source>      Import a local skill or HTTPS Git repository\n  tfvn skill list              List personal skills\n  tfvn skill show <name> [revision]  Inspect a skill\n  tfvn skill assign <department> <skills...>  Assign skills\n  tfvn skill unassign <department> <skills...>  Remove assignments\n  tfvn prompt show [target]     Inspect effective behavioral guidance\n  tfvn prompt set <target> <text>  Set master or department guidance\n  tfvn prompt reset <target>    Restore inherited guidance\n  tfvn departments             Department profiles\n  tfvn doctor [--live]          Check tools and provider setup\n\nOptions:\n  --json                       Versioned JSON events\n  --repo <path>                Repository (default: current directory)\n  --state <path>               Local journal/artifact directory\n  --config <path>              Trusted user settings\n  --project                    Edit repository prompt settings (prompt only)\n  --file <path>                Read prompt text from a file (prompt set only)\n  --library <path>             Personal workflow/department/skill library\n  --git                       Import source as a Git repository (skill add)\n  --path <subdirectory>        Skill directory within Git repository\n  --ref <branch-or-tag>        Git revision to import\n  --workflow <name>            Select a saved workflow for run\n  --session <id>               Continue a planning conversation\n  --allow edit,execute         Explicit capabilities for this run\n  --snapshot head|working      Tracked source policy (default: head)\n  --include <path>             Select an untracked file (repeatable)\n  --cloud                      Submit authorized snapshot to configured cloud\n  --pr                         Publish a verified branch and draft GitHub PR\n  --mock                       Offline read-only demonstration\n  --help / --version\n`;
 async function main() {
   const { values, positionals } = parseArgs({
     allowPositionals: true,
@@ -29,7 +31,12 @@ async function main() {
       state: { type: "string" },
       config: { type: "string" },
       library: { type: "string" },
+      project: { type: "boolean" },
+      file: { type: "string" },
       workflow: { type: "string" },
+      git: { type: "boolean" },
+      path: { type: "string" },
+      ref: { type: "string" },
       session: { type: "string" },
       allow: { type: "string" },
       snapshot: { type: "string" },
@@ -61,6 +68,18 @@ async function main() {
   const command = positionals[0] ?? "interactive";
   if (
     values.cloud &&
+    (command === "prompt" || /^\s*\/prompt\b/.test(positionals[1] ?? ""))
+  )
+    throw new Error("Prompt management is local; --cloud is unsupported");
+  if (
+    values.cloud &&
+    (command === "skill" || /^\s*\/skill\b/.test(positionals[1] ?? ""))
+  )
+    throw new Error(
+      "Skill library management is local; --cloud is unsupported",
+    );
+  if (
+    values.cloud &&
     (values.workflow ||
       command === "workflow" ||
       /^\s*\/workflow\b/.test(positionals[1] ?? ""))
@@ -78,10 +97,51 @@ async function main() {
       "departments",
       "doctor",
       "workflow",
+      "skill",
+      "prompt",
     ].includes(command)
   )
     throw new Error(`Unknown command ${command}`);
+  if (
+    command !== "prompt" &&
+    (values.project !== undefined || values.file !== undefined)
+  )
+    throw new Error("--project and --file are used with tfvn prompt");
+  if (command === "prompt") {
+    const supported = new Set([
+      "json",
+      "repo",
+      "state",
+      "config",
+      "library",
+      "project",
+      "file",
+    ]);
+    for (const name of Object.keys(values))
+      if (!supported.has(name))
+        throw new Error(`--${name} is unsupported for tfvn prompt`);
+    const repository = resolve(values.repo ?? process.cwd());
+    const config = await readConfig(repository, values.config, values.library);
+    const result = await executePromptCommand(
+      { repository, config, trustedPath: values.config },
+      [
+        ...(values.project ? ["--project"] : []),
+        ...(values.file !== undefined ? ["--file", values.file] : []),
+        "--",
+        ...positionals.slice(1),
+      ],
+    );
+    if (values.json)
+      outputEvent(oneEvent(`prompt.${result.action}`, result.payload), true);
+    else process.stdout.write(terminalText(result.text) + "\n");
+    return;
+  }
   const workflowAction = command === "workflow" ? positionals[1] : undefined;
+  if (
+    (values.git || values.path || values.ref) &&
+    !(command === "skill" && positionals[1] === "add")
+  )
+    throw new Error("--git, --path and --ref are used with tfvn skill add");
   if (
     command === "workflow" &&
     !["plan", "save", "list", "show", "run"].includes(workflowAction ?? "")
@@ -142,6 +202,36 @@ async function main() {
           terminalText(JSON.stringify(payload, null, 2)) + "\n",
         );
     };
+    if (command === "skill") {
+      const base = Object.fromEntries(
+        Object.entries(config.departments).filter(
+          ([id]) => !config.personalDepartmentIds?.includes(id),
+        ),
+      );
+      const result = await executeSkillCommand(
+        new WorkflowLibrary(values.library),
+        base,
+        [
+          ...positionals.slice(1),
+          ...(values.git ? ["--git"] : []),
+          ...(values.path ? ["--path", values.path] : []),
+          ...(values.ref ? ["--ref", values.ref] : []),
+        ],
+        repository,
+      );
+      if (json) single(`skill.${result.action}`, result.payload);
+      else process.stdout.write(terminalText(result.text) + "\n");
+      return;
+    }
+    if (
+      values.cloud &&
+      Object.values(config.departments).some(
+        (profile) => profile.skills?.length,
+      )
+    )
+      throw new Error(
+        "Assigned personal skills require local execution; --cloud is unsupported",
+      );
     if (workflowAction === "list" || workflowAction === "show") {
       const library = new WorkflowLibrary(values.library);
       const base = Object.fromEntries(
@@ -347,6 +437,7 @@ async function main() {
       onEvent,
       mock,
       libraryPath: values.library,
+      trustedConfigPath: values.config,
       extensions: networkTools(config.allowedOrigins),
     });
     if (command === "interactive") {
@@ -375,7 +466,8 @@ async function main() {
           : command === "workflow"
             ? `/workflow ${positionals.slice(1).join(" ")}`
             : positionals.slice(1).join(" ");
-      if (request) journal.append(session.id, "message", { text: request });
+      if (request && !/^\s*\/prompt\b/.test(request))
+        journal.append(session.id, "message", { text: request });
       const result = await controller.execute(session.id, request, {
         signal: abort.signal,
         resume: command === "resume",

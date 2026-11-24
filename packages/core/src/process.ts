@@ -13,6 +13,8 @@ export async function runProcess(
     timeoutMs?: number;
     input?: string | Buffer;
     maxBytes?: number;
+    /** Base64 preserves binary stdout for callers that need lossless decoding. */
+    stdoutEncoding?: "utf8" | "base64";
     onOutput?: (chunk: string) => void;
   } = {},
 ): Promise<ProcessResult> {
@@ -79,7 +81,9 @@ export async function runProcess(
       else
         resolve({
           exitCode: code,
-          stdout: Buffer.concat(stdout).toString(),
+          stdout: Buffer.concat(stdout).toString(
+            options.stdoutEncoding ?? "utf8",
+          ),
           stderr: Buffer.concat(stderr).toString(),
         });
     });
