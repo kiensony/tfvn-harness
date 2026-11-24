@@ -47,7 +47,7 @@ export const skillDefinitionSchema = z
     ),
     source: z
       .object({
-        kind: z.enum(["local", "git"]),
+        kind: z.enum(["local", "git", "builtin"]),
         location: z.string(),
         path: z.string().optional(),
         ref: z.string().optional(),

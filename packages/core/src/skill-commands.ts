@@ -70,7 +70,7 @@ export async function executeSkillCommand(
       skills
         .map(
           (skill) =>
-            `${skill.name} · revision ${skill.revision} · ${skill.description}`,
+            `${skill.name} · ${skill.source.kind === "builtin" ? "built-in · " : ""}revision ${skill.revision} · ${skill.description}`,
         )
         .join("\n") || "No saved skills.";
   } else if (action === "show" && (args.length === 1 || args.length === 2)) {

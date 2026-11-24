@@ -17,6 +17,7 @@ import {
   type SkillImportOptions,
   type SkillReference,
 } from "./skills.js";
+import { starterSkills } from "./starter-skills.js";
 
 const id = z.string().regex(/^[a-z][a-z0-9_-]{0,63}$/);
 const text = z.string().trim().min(1);
@@ -199,7 +200,7 @@ export class WorkflowLibrary {
     const name = skillName(ref);
     const revisions = Object.hasOwn(catalog.skills, name)
       ? catalog.skills[name]
-      : undefined;
+      : starterSkills.get(name);
     const skill =
       typeof ref === "string"
         ? revisions?.at(-1)
@@ -208,7 +209,7 @@ export class WorkflowLibrary {
       throw new Error(
         `Unknown skill: ${name}${typeof ref === "string" ? "" : ` revision ${ref.revision}`}`,
       );
-    return skill;
+    return skill.source.kind === "builtin" ? structuredClone(skill) : skill;
   }
   private pinSkills(
     catalog: Catalog,
@@ -229,7 +230,9 @@ export class WorkflowLibrary {
     const imported = await importSkill(source, options);
     return this.update((catalog) => {
       if (!Object.hasOwn(catalog.skills, imported.name))
-        catalog.skills[imported.name] = [];
+        catalog.skills[imported.name] = [
+          ...(starterSkills.get(imported.name) ?? []),
+        ];
       const revisions = catalog.skills[imported.name]!;
       const skill = { ...imported, revision: revisions.length + 1 };
       revisions.push(skill);
@@ -237,7 +240,11 @@ export class WorkflowLibrary {
     });
   }
   async listSkills() {
-    return Object.values((await this.read()).skills)
+    const catalog = await this.read();
+    return Object.values({
+      ...Object.fromEntries(starterSkills),
+      ...catalog.skills,
+    })
       .flatMap((revisions) => {
         const skill = revisions.at(-1);
         return skill
@@ -246,7 +253,7 @@ export class WorkflowLibrary {
                 name: skill.name,
                 revision: skill.revision,
                 description: skill.description,
-                source: skill.source,
+                source: { ...skill.source },
               },
             ]
           : [];

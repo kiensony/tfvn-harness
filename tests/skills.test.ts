@@ -29,6 +29,71 @@ async function fixture() {
   return { root, source, library: new WorkflowLibrary(join(root, "library")) };
 }
 
+test("a fresh library offers starter skills offline and resolves only each department's selections", async () => {
+  const { root, library } = await fixture();
+  const listed = await library.listSkills();
+  assert.ok(listed.some((skill) => skill.name === "debugging"));
+  const starter = await library.loadSkill("debugging", 1);
+  assert.equal(starter.source.kind, "builtin");
+  assert.ok(starter.files["SKILL.md"]?.includes(starter.instructions));
+  await assert.rejects(readFile(join(library.root, "catalog.json")), {
+    code: "ENOENT",
+  });
+  assert.equal((await library.registry(departments)).dev!.skills, undefined);
+  await mkdir(join(root, ".tfvn"));
+  await writeFile(
+    join(root, ".tfvn/config.yaml"),
+    "departmentSkills:\n  dev: [debugging]\n  qa: [regression-testing]\n",
+  );
+  const config = await readConfig(
+    root,
+    join(root, "no-config.yaml"),
+    library.root,
+  );
+  assert.deepEqual(
+    (await library.resolveSkills(config.departments.dev!)).map((s) => s.name),
+    ["debugging"],
+  );
+  assert.deepEqual(
+    (await library.resolveSkills(config.departments.qa!)).map((s) => s.name),
+    ["regression-testing"],
+  );
+  assert.deepEqual(await library.resolveSkills(config.departments.review!), []);
+});
+
+test("same-name imports keep pinned starter skills and pre-existing personal revisions intact", async () => {
+  const { root, source, library } = await fixture();
+  await writeFile(
+    join(source, "SKILL.md"),
+    document("Personal debugging guidance").replace(
+      "name: accessibility",
+      "name: debugging",
+    ),
+  );
+  await library.assignSkills("dev", ["debugging"], departments);
+  assert.equal((await library.addSkill(source)).revision, 2);
+  const dev = (await library.registry(departments)).dev!;
+  assert.equal((await library.resolveSkills(dev))[0]!.source.kind, "builtin");
+  assert.equal(
+    (await library.loadSkill("debugging")).instructions,
+    "Personal debugging guidance",
+  );
+  const legacy = new WorkflowLibrary(join(root, "legacy"));
+  const local = { ...(await library.loadSkill("debugging", 2)), revision: 1 };
+  await mkdir(legacy.root);
+  await writeFile(
+    join(legacy.root, "catalog.json"),
+    JSON.stringify({
+      schemaVersion: 1,
+      workflows: {},
+      departments: {},
+      skills: { debugging: [local] },
+    }),
+  );
+  assert.deepEqual(await legacy.loadSkill("debugging", 1), local);
+  assert.equal((await legacy.addSkill(source)).revision, 2);
+});
+
 test("imported skill revisions and department assignments survive source and library edits", async () => {
   const { source, library } = await fixture();
   const first = await library.addSkill(source);
@@ -49,7 +114,12 @@ test("imported skill revisions and department assignments survive source and lib
     /Updated/,
   );
   assert.equal(registry.qa!.skills, undefined);
-  assert.equal((await library.listSkills()).length, 1);
+  assert.deepEqual(
+    (await library.listSkills())
+      .filter((s) => s.source.kind === "local")
+      .map((s) => s.name),
+    ["accessibility"],
+  );
   await library.assignSkills("dev", ["accessibility"], departments, true);
   assert.deepEqual(
     await library.resolveSkills((await library.registry(departments)).dev!),
@@ -172,11 +242,12 @@ test("invalid imports and missing skill assignments leave the catalog unchanged"
 
 test("oversized and binary skill bundles are rejected before publishing", async () => {
   const { source, library } = await fixture();
+  const before = await library.listSkills();
   await writeFile(join(source, "payload.bin"), Buffer.from([0, 1, 2]));
   await assert.rejects(library.addSkill(source), /UTF-8/);
   await writeFile(join(source, "payload.bin"), "a".repeat(1_000_001));
   await assert.rejects(library.addSkill(source), /size limit/);
-  assert.deepEqual(await library.listSkills(), []);
+  assert.deepEqual(await library.listSkills(), before);
 });
 
 test("Git skill imports use the selected revision and subdirectory without running repository code", async () => {
@@ -270,7 +341,11 @@ test("CLI adds, inspects, assigns and unassigns skills without model credentials
     [{ name: "accessibility", revision: 1 }],
   );
   const list = await invoke("skill", "list");
-  assert.equal(JSON.parse(list.stdout).payload.skills[0].name, "accessibility");
+  assert.ok(
+    JSON.parse(list.stdout).payload.skills.some(
+      (s: { name: string }) => s.name === "accessibility",
+    ),
+  );
   const show = await invoke("skill", "show", "accessibility");
   assert.match(JSON.parse(show.stdout).payload.skill.instructions, /keyboard/);
   assert.equal(

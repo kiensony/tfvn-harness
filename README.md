@@ -129,6 +129,38 @@ Guidance supplements department roles, skills, and task instructions. It does no
 
 ## Department skills
 
+Run `tfvn skill list` to see the starter library. The built-in skills are available offline on a fresh install. Choose skills for each department with `tfvn skill assign`, the interactive `/skill assign` command, or a project's `.tfvn/config.yaml`. Departments start with their existing role instructions and receive additional guidance only when you assign it.
+
+```bash
+tfvn skill show debugging
+tfvn skill assign dev debugging regression-testing
+tfvn skill assign qa regression-testing
+tfvn skill unassign dev regression-testing
+tfvn departments
+```
+
+This example project configuration suggests assignments for the twelve built-in departments. Copy the entries that fit your project. Custom departments can use the same skills.
+
+```yaml
+departmentSkills:
+  assistant: [evidence-synthesis, task-planning]
+  planner: [task-planning]
+  architect: [architecture-decisions]
+  designer: [accessible-ui]
+  dev: [feature-implementation, debugging, regression-testing]
+  test: [regression-testing, debugging]
+  qa: [regression-testing]
+  review: [code-review]
+  security: [security-review]
+  devops: [release-readiness]
+  docs: [technical-writing]
+  research: [evidence-synthesis]
+```
+
+Assignments currently run locally. Your existing personal revisions keep their names and numbers. If you import a skill under a starter name for the first time, the import becomes the next revision and earlier pins keep their original contents.
+
+### Import a custom skill
+
 Import reusable instructions from a local `SKILL.md` file, a folder containing `SKILL.md`, or a Git repository. Skills live alongside workflows in `~/.config/tfvn/library`; `--library <path>` selects another library. A skill needs YAML frontmatter and instructions:
 
 ```markdown
