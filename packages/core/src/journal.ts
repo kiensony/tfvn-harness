@@ -72,27 +72,49 @@ export class Journal {
     payload: unknown,
     taskId?: string,
   ): SessionEvent {
+    return this.transaction(() =>
+      this.appendInTransaction(sessionId, type, payload, taskId),
+    );
+  }
+  /** Atomically publish a checkpoint and its lifecycle event without nesting transactions. */
+  checkpointAndAppend(
+    sessionId: string,
+    checkpointKey: string,
+    value: unknown,
+    type: string,
+    payload: unknown,
+    taskId?: string,
+  ): SessionEvent {
     return this.transaction(() => {
-      this.session(sessionId);
-      const r = this.db
-        .prepare(
-          "SELECT COALESCE(MAX(seq),0)+1 AS seq FROM events WHERE session_id=?",
-        )
-        .get(sessionId) as { seq: number };
-      const event: SessionEvent = {
-        schemaVersion: 1,
-        sessionId,
-        sequence: r.seq,
-        type,
-        timestamp: new Date().toISOString(),
-        payload,
-        ...(taskId ? { taskId } : {}),
-      };
-      this.db
-        .prepare("INSERT INTO events VALUES(?,?,?)")
-        .run(sessionId, r.seq, JSON.stringify(event));
-      return event;
+      this.saveCheckpoint(sessionId, checkpointKey, value);
+      return this.appendInTransaction(sessionId, type, payload, taskId);
     });
+  }
+  private appendInTransaction(
+    sessionId: string,
+    type: string,
+    payload: unknown,
+    taskId?: string,
+  ): SessionEvent {
+    this.session(sessionId);
+    const r = this.db
+      .prepare(
+        "SELECT COALESCE(MAX(seq),0)+1 AS seq FROM events WHERE session_id=?",
+      )
+      .get(sessionId) as { seq: number };
+    const event: SessionEvent = {
+      schemaVersion: 1,
+      sessionId,
+      sequence: r.seq,
+      type,
+      timestamp: new Date().toISOString(),
+      payload,
+      ...(taskId ? { taskId } : {}),
+    };
+    this.db
+      .prepare("INSERT INTO events VALUES(?,?,?)")
+      .run(sessionId, r.seq, JSON.stringify(event));
+    return event;
   }
   events(id: string, after = 0): SessionEvent[] {
     this.session(id);

@@ -22,6 +22,7 @@ const reserved = [
   "remove",
   "shell",
   "git_diff",
+  "skill_read",
 ];
 export class ExtensionRegistry {
   private tools = new Map<string, ExtensionSpec>();

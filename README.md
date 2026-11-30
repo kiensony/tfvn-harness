@@ -78,6 +78,7 @@ Use the [TypeScript](examples/typescript-api) or [Python](examples/python-api) f
 
 ```bash
 tfvn status <session> --json
+tfvn tasks <session> --json
 tfvn resume <session>
 tfvn run 'Fix pagination' --allow edit,execute --pr
 ```
@@ -86,7 +87,142 @@ tfvn run 'Fix pagination' --allow edit,execute --pr
 
 Local state defaults to `~/.local/state/tfvn`; use `--state` or `TFVN_STATE_DIR` to override. SQLite stores events, checkpoints, usage reservations and operation results. Artifact filenames are SHA-256 content addresses. An interrupted side effect with uncertain completion blocks replay until a human inspects the workspace; the harness does not guess that rerunning is harmless.
 
-Terminal controls: `/plan`, `/build`, `/test`, `/review`, `/team`, `/tasks`, `/diff`, `/context`, `/model`, `/budget`, `/permissions`, `/pause`, `/resume`, `/cancel`. `/model` lists assignments; `/budget` shows spending and limits; edit trusted settings between sessions to change them. `/permissions read,edit,execute` changes the current session's grants. Ctrl-C cancels active work, or exits when idle. `/context` expands detailed event traces. Messages sent during a run return through the coordinator, preserve existing work, and invalidate earlier requirements and evidence before delivery.
+`tfvn tasks <session>` and `/tasks` show the current run's journal-backed task status, owner, dependencies, waiting or blocking reason, token usage, cost and accepted revision. `--json` emits a schemaVersion 1 `tasks` event containing the versioned projection. Local inspection needs only the journal: no provider credentials, project configuration or edit/execute grants. Legacy runs show unknown status and unrecorded usage/revisions; a legacy graph or model response does not prove acceptance.
+
+New local coding runs use structured delegation by default. Each assignment names its acceptance criteria, deliverables, verification commands and allowed paths. Workers use isolated workspaces and return structured reports; verified handoffs carry changes, evidence, usage and revision identity to dependent workers. Acceptance requires controller verification and integration. Pause, cancellation or a terminal task failure stops new admissions and drains active workers, preserving accepted siblings. Resume retains frozen inputs and workspaces, skips accepted tasks and retries eligible interrupted work; failed or blocked tasks stop admissions until reconciled. Legacy checkpoints continue through their original workflow. Cloud execution currently retains the legacy workflow.
+
+Terminal controls: `/plan`, `/build`, `/test`, `/review`, `/workflow`, `/skill`, `/prompt`, `/team`, `/tasks`, `/diff`, `/context`, `/model`, `/budget`, `/permissions`, `/pause`, `/resume`, `/cancel`. `/model` lists assignments; `/budget` shows spending and limits; edit trusted settings between sessions to change them. `/permissions read,edit,execute` changes the current session's grants. Ctrl-C cancels active work, or exits when idle. `/context` expands detailed event traces. Messages sent during an ordinary run return through the coordinator, preserve existing work, and invalidate earlier requirements and evidence before delivery.
+
+Type `/` to see command suggestions, then keep typing to filter them. Use ↑/↓ to select, Tab to complete, and Esc to dismiss; Enter submits the current input. Autocomplete also suggests subcommands for `/workflow`, `/skill`, and `/prompt`. For example, `/prom` + Tab becomes `/prompt `, then `s` offers `show` and `set`.
+
+## Customize agent behavior
+
+Set a master prompt for all departments and extra instructions for individual agents. Personal defaults live in `~/.config/tfvn/config.yaml` (or `--config` / `TFVN_CONFIG`). Project `.tfvn/config.yaml` accepts the same `prompts` section and overrides individual personal entries:
+
+```yaml
+prompts:
+  master: |
+    Use concise explanations. State assumptions and cite relevant files.
+  departments:
+    dev: |
+      Prefer small changes that follow existing project conventions.
+    review: |
+      Lead with reproducible correctness issues, ordered by severity.
+```
+
+Manage these settings without opening the YAML file:
+
+```bash
+tfvn prompt show
+tfvn prompt show dev
+tfvn prompt set master "Be concise and explain tradeoffs."
+tfvn prompt set @dev "Follow the existing naming conventions." --project
+tfvn prompt set master --file ./agent-instructions.txt --project
+tfvn prompt reset dev --project
+```
+
+Use the same commands in the terminal, for example `/prompt set master "Answer in Vietnamese."` or `/prompt show dev`. `show` displays effective guidance, its source, and the department's base role. Quote inline text; `--file` reads multiline UTF-8 text relative to the repository. Commands edit personal settings by default; `--project` selects project settings. Existing YAML comments and unrelated settings are preserved. No model credentials or inference are needed.
+
+Project overrides apply per entry: overriding `dev` preserves other personal department prompts. An empty string (`tfvn prompt set master "" --project`) disables an inherited prompt; `reset` removes the selected layer's entry and restores inheritance. Built-in, project, and personal departments accept guidance. If a custom department is named `master`, address it as `@master`; bare `master` always selects the shared prompt. Master prompts support up to 32,000 characters; each department prompt supports up to 16,000.
+
+Guidance supplements department roles, skills, and task instructions. It does not grant tools, change permissions, or bypass verification. Command changes apply to new runs; restart an open terminal session after editing YAML directly. Resumed runs retain their original prompts, and interrupted workflow-planning turns retain theirs until the next turn. Cloud submissions carry the effective prompt text, so remote agents use the same customization. Prompt-management commands run locally.
+
+## Department skills
+
+Run `tfvn skill list` to see the starter library. The built-in skills are available offline on a fresh install. Choose skills for each department with `tfvn skill assign`, the interactive `/skill assign` command, or a project's `.tfvn/config.yaml`. Departments start with their existing role instructions and receive additional guidance only when you assign it.
+
+```bash
+tfvn skill show debugging
+tfvn skill assign dev debugging regression-testing
+tfvn skill assign qa regression-testing
+tfvn skill unassign dev regression-testing
+tfvn departments
+```
+
+This example project configuration suggests assignments for the twelve built-in departments. Copy the entries that fit your project. Custom departments can use the same skills.
+
+```yaml
+departmentSkills:
+  assistant: [evidence-synthesis, task-planning]
+  planner: [task-planning]
+  architect: [architecture-decisions]
+  designer: [accessible-ui]
+  dev: [feature-implementation, debugging, regression-testing]
+  test: [regression-testing, debugging]
+  qa: [regression-testing]
+  review: [code-review]
+  security: [security-review]
+  devops: [release-readiness]
+  docs: [technical-writing]
+  research: [evidence-synthesis]
+```
+
+Assignments currently run locally. Your existing personal revisions keep their names and numbers. If you import a skill under a starter name for the first time, the import becomes the next revision and earlier pins keep their original contents.
+
+### Import a custom skill
+
+Import reusable instructions from a local `SKILL.md` file, a folder containing `SKILL.md`, or a Git repository. Skills live alongside workflows in `~/.config/tfvn/library`; `--library <path>` selects another library. A skill needs YAML frontmatter and instructions:
+
+```markdown
+---
+name: accessibility
+description: Check keyboard navigation, focus order and accessible names
+---
+Inspect the changed UI. Report reproducible accessibility findings with file references.
+```
+
+```bash
+tfvn skill add ./skills/accessibility
+tfvn skill add https://github.com/example/skills.git --path skills/accessibility --ref v1
+tfvn skill list
+tfvn skill show accessibility
+tfvn skill assign dev accessibility
+tfvn skill assign review accessibility
+tfvn departments
+tfvn skill unassign dev accessibility
+```
+
+Use the same commands inside the terminal with `/skill`, for example `/skill assign @dev accessibility`. `/team` shows each department's assigned skills. Importing or assigning a skill does not launch an agent and needs no model credentials. `--git` explicitly imports a Git repository, including an absolute local repository path; HTTPS URLs are recognized automatically. Git imports support a branch or tag through `--ref` and record the resolved commit. Repositories containing several skills require one import per skill subdirectory.
+
+Reimporting creates an immutable revision. Run `skill assign` again to select the newest revision for that department; existing assignments stay pinned until changed. `skill show <name> <revision>` inspects an older revision. Built-in, project and personal departments support assignments. Saved workflow revisions retain the skills pinned to their personal department revisions. Each execution freezes skill contents, so updating the library affects future runs and does not change resumed work.
+
+Folder imports include supporting UTF-8 files, which the assigned agent can inspect through the read-only `skill_read` tool. Importing never checks out Git files or runs hooks, filters or scripts. Symlinks, submodules, binary files and oversized bundles are rejected; credential paths are excluded. A bundle may contain up to 100 files, 1 MB per file and 4 MB total, with up to 64,000 characters of primary instructions. Skills provide guidance within existing department scope and run permissions; metadata such as `allowed-tools` does not grant capabilities. Personal skills currently execute locally and are not uploaded to cloud workers.
+
+Project `.tfvn/config.yaml` can assign imported skills using `departmentSkills: {dev: [accessibility]}` or a custom department's `skills: [accessibility]` field. Names resolve to the latest imported revision when a new run starts; `{name: accessibility, revision: 1}` pins a revision. Personal assignments made with `skill assign` override project assignments for that department. The existing top-level `skills` list continues to load shared repository instruction files.
+
+## Reusable personal workflows
+
+Use `/workflow plan <name>` in the terminal to design or revise a workflow with the configured planner model. Continue in plain language, including department mentions. Planning has read authority only; mentions describe the draft and never launch workers. The planner can propose personal departments with their model, instructions, tools and capabilities. The preview includes every stage, pass condition, failure route, retry limit, proposed department revision and required final verification. Unresolved choices prevent saving.
+
+```text
+/workflow plan release Develop, then test and security audit in parallel, then prepare operations and infrastructure locally
+...continue the planning conversation...
+/workflow save
+/workflow show release
+/workflow run release Fix the pagination boundary bug
+```
+
+Saving does not execute anything. Workflows and personal departments live in `~/.config/tfvn/library`; `--library <path>` selects another library. Revisions are immutable, and workflows pin the personal department revisions they use. Personal profiles appear in `tfvn departments`, `/team` and mention routing. IDs cannot shadow built-in or project profiles. Profiles never grant permissions or enable unavailable tools.
+
+The noninteractive equivalents support journaled planning sessions:
+
+```bash
+tfvn workflow plan release 'Develop, test and audit, then prepare operations' --json
+tfvn workflow plan release 'On validation failure, retry development twice' --session <session>
+tfvn workflow save --session <session>
+tfvn workflow list
+tfvn workflow show release
+tfvn workflow run release 'Fix pagination' --allow edit,execute
+tfvn run 'Fix pagination' --workflow release --allow edit,execute
+```
+
+Select a workflow explicitly for each run. The planner resolves its assignments and allowed paths against the current repository, and `$project` check selectors use that repository's configured checks. Work stages run independent writers concurrently and serialize overlapping paths in declared order. Validation participants inspect one frozen revision with no editing authority. Test gates require recorded command results; review gates require structured assessments with evidence. All participants must succeed before the next stage starts.
+
+Saved failure routes either pause progression or repair an earlier work stage. Selected repair routes default to two retries, shown in the preview. Repairs start from the latest candidate and rerun the target and subsequent stages with fresh evidence. Retry exhaustion, missing permissions, malformed reports, uncertain side effects and unavailable infrastructure block progression and preserve the journal and workspaces. Resume retains completed participants and checks within the current attempt; it does not reset retry counters. A paused rejection requires a new run or deliberate reconciliation, rather than implicit approval.
+
+Every candidate still passes the existing risk classification, repository and baseline checks, independent acceptance checks where required, and mandatory Claude reviewers. Custom department approvals cannot replace those reviewers. `/tasks`, `tfvn tasks` and status JSON include stage, attempt, gate outcome, waiting reason, usage and revisions. New workflow runs use execution checkpoint version 3; older versions retain their original execution paths.
+
+Workflow structure, effective profiles and run inputs stay fixed during execution. Editing the library affects future runs. New instructions during a workflow pause it and require a new run; changing structure requires a new saved revision. Operations and infrastructure stages prepare and validate local changes. Cloud execution, deployment, arbitrary branching and invented runtime stages are outside this version; `--cloud` is rejected for custom workflows.
 
 ## Cloud development
 

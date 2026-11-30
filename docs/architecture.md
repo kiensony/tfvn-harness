@@ -12,6 +12,12 @@ Every model request has a reservation. Complete responses are persisted before a
 
 All modifying tasks use worktrees. Snapshot construction uses a temporary index and file-object hashing without clean filters. Task checkout writes blobs without smudge filters. Coding containers cannot replace `.git`, and the controller checks each task's Git pointer against the owning repository before committing or examining delivery state. Integration uses a separate workspace and a repository lease. Conflicts are reported, preserving the original checkout.
 
+New local coding runs use execution version 2 structured delegation; cloud and persisted legacy runs retain execution version 1. Validated assignments contain owner, dependencies, acceptance criteria, instructions, deliverables, verification and literal allowed paths. Workers receive frozen inputs and verified dependency handoffs in isolated workspaces. Structured worker reports alone do not accept a task: the controller verifies scope and contribution identity, integrates changes and persists the accepted revision and evidence.
+
+Task records and lifecycle events commit atomically in the journal. The CLI `tasks` command and TUI `/tasks` share one renderer over the current-run projection, including owner, dependencies, status, reason, usage and accepted revision. Inspection never contacts providers or loads project settings. Legacy statuses are explicitly unknown because earlier graphs and responses did not record verified task acceptance.
+
+The scheduler admits ready tasks continuously within configured concurrency. Pause, cancellation and terminal failure stop admissions while active workers drain; accepted siblings remain durable. Resume skips accepted tasks, retains frozen inputs/workspaces and recovers interrupted work. Failed or blocked records prevent further admissions, and uncertain side effects require reconciliation. Existing version 1 checkpoints stay on their original path.
+
 ## Evidence
 
 A `CheckRun` or `ReviewVerdict` binds the candidate commit, base, acceptance-criteria digest, check-profile digest, sandbox identity and harness version. Features and sensitive changes also require frozen independent acceptance tests derived by Claude from the baseline. Those tests are injected into a separate QA workspace and run read-only. Developer changes cannot replace that stored acceptance bundle.

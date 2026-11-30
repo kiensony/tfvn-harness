@@ -5,6 +5,7 @@ import { z } from "zod";
 import {
   assessmentSchema,
   deliveryGate,
+  sameIdentity,
   routeSchema,
   VERSION,
   type Capability,
@@ -35,6 +36,41 @@ import {
 } from "./workspace.js";
 import { safePath } from "./paths.js";
 import { type ExtensionRegistry } from "./extensions.js";
+import {
+  WorkflowAuthoring,
+  controllerLibrary,
+  baseDepartments,
+} from "./workflow-authoring.js";
+import { validateWorkflow, type FrozenWorkflow } from "./workflow-library.js";
+import { executeSkillCommand, skillArguments } from "./skill-commands.js";
+import type { SkillDefinition } from "./skills.js";
+import { resolvePrompts, type PromptSettings } from "./prompts.js";
+import {
+  executePromptCommand,
+  parsePromptArguments,
+} from "./prompt-commands.js";
+import {
+  executeCustomStages,
+  routeWorkflowFailure,
+  validateWorkflowRunPlan,
+  workflowRunPlanSchema,
+  type CustomWorkflowState,
+} from "./custom-workflow.js";
+
+import {
+  DelegationTaskStore,
+  delegationPlanSchema,
+  validateDelegationPlan,
+  workerReportSchema,
+  type DelegationInput,
+  type DelegationPlan,
+} from "./delegation.js";
+import {
+  executeDelegation,
+  integrateDelegation,
+  repairGroups,
+  workerContract,
+} from "./delegation-workflow.js";
 
 interface GraphNode {
   id: string;
@@ -221,17 +257,26 @@ const qaPlanSchema = z
   .strict();
 
 interface RunState {
+  /** Absent in released checkpoints, which must retain legacy execution. */
+  executionVersion?: 1 | 2 | 3;
+  custom?: CustomWorkflowState;
   id: string;
   request: string;
   configDigest: string;
+  /** Effective guidance stays fixed for every task, including tasks started on resume. */
+  promptSnapshot?: PromptSettings;
+  skillSnapshot?: Record<string, SkillDefinition[]>;
+  skillVersions?: Record<string, string>;
   context: string;
   route?: RouteDecision;
-  plan?: Plan;
+  plan?: Plan | DelegationPlan;
   qaPlan?: z.infer<typeof qaPlanSchema>;
   snapshot?: Snapshot;
   workspace?: Workspace;
   revision?: string;
   round: number;
+  /** V2 candidate preparation completed; resume verification without recomputing repairs. */
+  preparedRound?: number;
   checks: CheckRun[];
   reviews: ReviewVerdict[];
   artifacts: string[];
@@ -249,6 +294,11 @@ interface RunState {
   result?: TaskResult;
 }
 export interface ControllerOptions {
+  placement?: "local" | "cloud";
+  libraryPath?: string;
+  trustedConfigPath?: string;
+  /** Cloud workers explicitly retain the legacy engine for this release. */
+  executionVersion?: 1 | 2;
   repository: string;
   stateRoot: string;
   journal: Journal;
@@ -275,10 +325,45 @@ export class Controller {
       resume?: boolean;
       snapshot?: SnapshotPolicy;
       steering?: () => string[] | Promise<string[]>;
+      workflow?: string | FrozenWorkflow;
     } = {},
   ): Promise<TaskResult> {
-    const o = this.options,
-      j = o.journal;
+    if (
+      this.options.journal.session(sessionId).repository !==
+      this.options.repository
+    )
+      throw new Error("Session belongs to another repository");
+    if (/^\s*\/prompt\b/.test(request))
+      return this.managePrompts(sessionId, request, opts.signal);
+    if (/^\s*\/skill\b/.test(request))
+      return this.manageSkills(sessionId, request, opts.signal);
+    const workflowRun = /^\s*\/workflow\s+run\s+(\S+)\s+([\s\S]+)$/.exec(
+      request,
+    );
+    if (workflowRun) {
+      opts = { ...opts, workflow: workflowRun[1]! };
+      request = workflowRun[2]!;
+    }
+    const authoring = new WorkflowAuthoring(this.options);
+    if (
+      this.options.placement === "cloud" &&
+      (opts.workflow ||
+        /^\s*\/workflow\b/.test(request) ||
+        authoring.active(sessionId) ||
+        this.options.journal.checkpoint<RunState>(sessionId, "activeRun")
+          ?.executionVersion === 3)
+    )
+      throw new Error(
+        "Custom workflows and workflow planning are local; cloud execution is unsupported",
+      );
+    if (
+      !opts.workflow &&
+      (/^\s*\/workflow\b/.test(request) ||
+        (authoring.active(sessionId) && !/^\s*\//.test(request)))
+    )
+      return authoring.handle(sessionId, request, opts);
+    let o = this.options;
+    const j = o.journal;
     const session = j.session(sessionId);
     if (session.repository !== o.repository)
       throw new Error("Session belongs to another repository");
@@ -288,10 +373,108 @@ export class Controller {
       abort.signal,
     ]);
     let state = j.checkpoint<RunState>(sessionId, "activeRun");
+    if (opts.resume && opts.workflow)
+      throw new Error(
+        "Resume uses the frozen workflow; do not select a new workflow",
+      );
+    const selectedWorkflow = opts.workflow
+      ? typeof opts.workflow === "string"
+        ? await controllerLibrary(o).load(opts.workflow, baseDepartments(o))
+        : structuredClone(opts.workflow)
+      : undefined;
+    const frozenDepartments =
+      opts.resume && state?.custom
+        ? state.custom.departments
+        : selectedWorkflow
+          ? { ...o.config.departments, ...selectedWorkflow.departments }
+          : undefined;
+    if (frozenDepartments)
+      o = {
+        ...o,
+        config: {
+          ...o.config,
+          departments: structuredClone(frozenDepartments),
+        },
+      };
+    if (selectedWorkflow)
+      validateWorkflow(selectedWorkflow.definition, o.config.departments);
+    if (
+      o.placement === "cloud" &&
+      Object.values(o.config.departments).some(
+        (profile) => profile.skills?.length,
+      )
+    )
+      throw new Error("Assigned personal skills require local execution");
+    let skillSnapshot = opts.resume ? state?.skillSnapshot : undefined;
+    if (!skillSnapshot) {
+      const entries = await Promise.all(
+        Object.entries(o.config.departments)
+          .filter(([, profile]) => profile.skills !== undefined)
+          .map(
+            async ([id, profile]) =>
+              [id, await controllerLibrary(o).resolveSkills(profile)] as const,
+          ),
+      );
+      if (entries.length || !opts.resume || !state)
+        skillSnapshot = Object.fromEntries(entries);
+    }
+    const skillVersions = skillSnapshot
+      ? ((opts.resume ? state?.skillVersions : undefined) ??
+        Object.fromEntries(
+          Object.entries(o.config.departments).map(([id, profile]) => [
+            id,
+            profile.version,
+          ]),
+        ))
+      : undefined;
+    if (skillSnapshot) {
+      const profiles = Object.fromEntries(
+        Object.entries(o.config.departments).map(([id, profile]) => {
+          const { skills: _, ...rest } = profile;
+          return [
+            id,
+            {
+              ...rest,
+              version: skillVersions?.[id] ?? profile.version,
+              ...(Object.hasOwn(skillSnapshot!, id)
+                ? {
+                    skills: skillSnapshot![id]!.map((skill) => ({
+                      name: skill.name,
+                      revision: skill.revision,
+                    })),
+                  }
+                : {}),
+            },
+          ];
+        }),
+      );
+      const { departmentSkills: _, ...project } = o.config.project;
+      o = { ...o, config: { ...o.config, project, departments: profiles } };
+    }
+    const promptSnapshot =
+      opts.resume && state ? state.promptSnapshot : resolvePrompts(o.config);
+    // Legacy checkpoints retain their original config digest. New runs hash
+    // effective, frozen guidance instead of mutable source configuration layers.
+    let digestConfig = o.config;
+    if (promptSnapshot !== undefined) {
+      const { prompts: _trustedPrompts, ...rest } = o.config;
+      const { prompts: _projectPrompts, ...project } = o.config.project;
+      digestConfig = { ...rest, project };
+    }
+    const configDigest = digest({
+      ...digestConfig,
+      ...(promptSnapshot && Object.keys(promptSnapshot).length
+        ? { promptSnapshot }
+        : {}),
+      ...(frozenDepartments ? { personalDepartmentIds: undefined } : {}),
+      ...(skillSnapshot && Object.keys(skillSnapshot).length
+        ? { skillSnapshot }
+        : {}),
+    });
     if (
       opts.resume &&
       state?.configDigest !== undefined &&
-      state.configDigest !== digest(o.config)
+      state.configDigest !== configDigest
     )
       throw new Error(
         "Configuration changed; start a new run so prior evidence cannot be reused",
@@ -328,9 +511,28 @@ export class Controller {
     }
     if (!opts.resume || !state || superseded) {
       state = {
+        executionVersion: selectedWorkflow ? 3 : (o.executionVersion ?? 2),
+        ...(selectedWorkflow
+          ? {
+              custom: {
+                frozen: selectedWorkflow,
+                departments: structuredClone(o.config.departments),
+                cursor: 0,
+                attempt: 0,
+                retries: {},
+                attempts: [],
+              },
+            }
+          : {}),
         id: randomUUID(),
         request,
-        configDigest: digest(o.config),
+        configDigest,
+        ...(promptSnapshot !== undefined
+          ? { promptSnapshot: structuredClone(promptSnapshot) }
+          : {}),
+        ...(skillSnapshot
+          ? { skillSnapshot: structuredClone(skillSnapshot), skillVersions }
+          : {}),
         context: await this.context(sessionId),
         round: 0,
         checks: [],
@@ -352,7 +554,7 @@ export class Controller {
         }
       }
     } else {
-      if (state.configDigest !== digest(o.config))
+      if (state.configDigest !== configDigest)
         throw new Error(
           "Configuration changed; start a new run so prior evidence cannot be reused",
         );
@@ -367,6 +569,17 @@ export class Controller {
       const messages =
         (await opts.steering?.())?.filter((text) => text.trim()) ?? [];
       if (messages.length) {
+        if (s.custom) {
+          this.emit(sessionId, "workflow.steering", {
+            messages,
+            reason:
+              "Workflow inputs are frozen; start a new run with these instructions",
+          });
+          abort.abort(new Error("paused"));
+          throw new Error(
+            "Workflow inputs are frozen; start a new run with the new instructions",
+          );
+        }
         s.pendingMessages = [...(s.pendingMessages ?? []), ...messages];
         s.checks = [];
         s.reviews = [];
@@ -396,6 +609,8 @@ export class Controller {
       workspace = inspectRoot,
       extra = "",
       readOnly = true,
+      delegated?: { input: DelegationInput; dependencies: string[] },
+      taskSignal = signal,
     ): Promise<AgentOutput> => {
       await readSteering();
       const role = o.config.departments[department];
@@ -434,6 +649,13 @@ export class Controller {
           ? role.capabilities.filter((c) => c !== "edit")
           : role.capabilities,
         instructions: role.instructions + "\n" + extra,
+        ...(s.custom && readOnly
+          ? {
+              tools: role.tools.filter(
+                (name) => !o.extensions?.get(name)?.sideEffect,
+              ),
+            }
+          : {}),
       };
       const task: TaskSpec = {
         schemaVersion: 1,
@@ -441,7 +663,7 @@ export class Controller {
         sessionId,
         department,
         request: prompt,
-        dependencies: [],
+        dependencies: delegated?.dependencies ?? [],
         snapshot: s.snapshot?.id ?? "repository-readonly",
         requirements: digest(s.plan?.criteria ?? request),
         permissions: o.grants,
@@ -462,6 +684,7 @@ export class Controller {
         {
           secretPaths: o.config.project.secretPaths,
           readOnly,
+          skills: s.skillSnapshot?.[department],
           onCommand: (data) =>
             this.emit(sessionId, "command.started", {
               department,
@@ -474,6 +697,7 @@ export class Controller {
         journal: j,
         artifacts: o.artifacts,
         broker,
+        prompts: s.promptSnapshot ?? resolvePrompts(o.config),
         adapter: o.adapter(scoped),
         limits: {
           task: o.config.limits.taskDollars,
@@ -486,12 +710,13 @@ export class Controller {
         department,
         taskId: id,
         workspace,
-        dependencies: [],
+        dependencies: delegated?.dependencies ?? [],
         requirements: task.requirements,
+        ...(scoped.skills?.length ? { skills: scoped.skills } : {}),
       });
       const result = await runtime.run(task, scoped, {
-        signal,
-        context: s.context,
+        signal: taskSignal,
+        context: delegated?.input.context ?? s.context,
         steering: readSteering,
       });
       await readSteering();
@@ -630,6 +855,7 @@ export class Controller {
     }, 15000);
     renew.unref();
     try {
+      if (selectedWorkflow) authoring.deactivate(sessionId);
       save();
       j.setStatus(sessionId, "running");
       if (s.continuation && !s.snapshot) {
@@ -726,6 +952,10 @@ export class Controller {
         throw new Error(
           "Route requires cloud execution; submit an authorized snapshot with --cloud",
         );
+      if (s.custom && s.route.scope === "read")
+        throw new Error(
+          "Custom workflows require a writable task and final delivery verification",
+        );
       if (s.route.scope === "read") {
         const names = [s.route.owner, ...s.route.collaborators];
         let text = "";
@@ -752,6 +982,14 @@ export class Controller {
           throw new Error(
             "No check profile configured. Add required tests/build/static checks to .tfvn/config.yaml.",
           );
+        if (
+          s.custom &&
+          new Set(o.config.project.checks.map((check) => check.name)).size !==
+            o.config.project.checks.length
+        )
+          throw new Error(
+            "Duplicate configured check names cannot be resolved in a custom workflow",
+          );
         if (!s.snapshot) {
           s.snapshot = await workspaces.snapshot(
             opts.snapshot ?? { tracked: "head", untracked: [] },
@@ -775,7 +1013,76 @@ export class Controller {
           save();
         }
         if (!s.plan) {
-          if (s.route.workflow === "small")
+          if (s.custom) {
+            const planned = await structured(
+              "workflow run plan",
+              "planner",
+              "workflow-plan",
+              request,
+              inspectRoot,
+              `WORKFLOW RUN PLAN: Resolve repository-specific assignments for this saved workflow: ${JSON.stringify(s.custom.frozen.definition)}. Return ONLY JSON matching ${JSON.stringify(z.toJSONSchema(workflowRunPlanSchema, { io: "input" }))}. Preserve every stage and participant ID and department exactly. Do not invent stages. Give concrete allowedPaths, criteria, deliverables, and verification. Leave dependencies empty; the controller serializes overlapping writers in declared order. Available check profiles: ${JSON.stringify(o.config.project.checks)}.`,
+              (text) => validateWorkflowRunPlan(parseJson(text), s.custom!),
+            );
+            s.custom.plan = planned.value;
+            s.plan = {
+              criteria: planned.value.criteria,
+              tasks: planned.value.stages.flatMap((stage) =>
+                stage.tasks.map((task) => ({
+                  ...task,
+                  id: `${stage.id}-${task.id}`,
+                })),
+              ),
+            };
+          } else if (s.executionVersion === 2) {
+            if (s.route.workflow === "small") {
+              const selected = o.config.departments[dispatchResult.owner];
+              const department =
+                selected?.scope === "write" &&
+                selected.capabilities.includes("edit")
+                  ? dispatchResult.owner
+                  : "dev";
+              s.plan = validateDelegationPlan(
+                {
+                  criteria: [{ id: "AC1", text: request }],
+                  tasks: [
+                    {
+                      id: "implementation",
+                      department,
+                      dependencies: [],
+                      instructions: request,
+                      criteria: ["AC1"],
+                      deliverables: [
+                        "Implement the requested change and relevant regression tests",
+                      ],
+                      verification: o.config.project.checks.map((c) => c.name),
+                      allowedPaths: ["."],
+                    },
+                  ],
+                },
+                o.config.departments,
+              );
+            } else {
+              const planned = await structured(
+                "plan",
+                "planner",
+                "plan",
+                request,
+                inspectRoot,
+                `Return ONLY JSON matching ${JSON.stringify(z.toJSONSchema(delegationPlanSchema, { io: "input" }))}. Declare literal allowedPaths, criterion IDs, deliverables and verification. Overlapping edits require ancestor dependencies. Writable departments: ${Object.values(
+                  o.config.departments,
+                )
+                  .filter(
+                    (d) =>
+                      d.scope === "write" && d.capabilities.includes("edit"),
+                  )
+                  .map((d) => d.id)
+                  .join(", ")}.`,
+                (text) =>
+                  validateDelegationPlan(parseJson(text), o.config.departments),
+              );
+              s.plan = planned.value;
+            }
+          } else if (s.route.workflow === "small")
             s.plan = {
               criteria: [{ id: "AC1", text: request }],
               tasks: [
@@ -828,12 +1135,221 @@ export class Controller {
             );
         }
         await ensureQa();
-        for (; s.round < 3; s.round++) {
+        for (; s.custom || s.round < 3; s.round++) {
           await readSteering();
           const round = s.round;
-          if (round === 0 && !s.workspace) {
+          if (s.custom) {
+            const custom = s.custom;
+            if (custom.finalRejected) {
+              if (
+                !routeWorkflowFailure(
+                  custom,
+                  "final-verification",
+                  custom.frozen.definition.finalVerification.onFailure,
+                  custom.finalRejected,
+                )
+              ) {
+                save();
+                throw new Error(custom.waitingReason);
+              }
+              this.emit(sessionId, "workflow.repair", {
+                schemaVersion: 1,
+                stage: "final-verification",
+                attempt: custom.attempt,
+                revision: s.revision,
+                target: custom.frozen.definition.stages[custom.cursor]!.id,
+              });
+              save();
+            }
+            const available = new Set(controllerLibrary(o).tools);
+            for (const stage of custom.frozen.definition.stages)
+              for (const participant of stage.participants) {
+                const role = o.config.departments[participant.department.id]!;
+                for (const tool of role.tools)
+                  if (!available.has(tool))
+                    throw new Error(`Unavailable tool: ${tool}`);
+                if (participant.validation?.kind === "tests")
+                  new PermissionPolicy(o.grants).require(
+                    "execute",
+                    role.capabilities,
+                  );
+              }
+            const integrated = await executeCustomStages({
+              state: custom,
+              journal: j,
+              sessionId,
+              runId: s.id,
+              request,
+              workspaces,
+              snapshot: s.snapshot,
+              revision: s.revision ?? s.snapshot.commit,
+              workspace: s.workspace,
+              concurrency: Math.min(
+                o.config.limits.workers,
+                o.config.limits.implementationWorkers,
+                o.config.limits.modifyingPerRepo,
+              ),
+              signal,
+              parse: parseJson,
+              onEvent: o.onEvent,
+              save: () => {
+                const candidate = custom.attempts.findLast(
+                  (a) => a.revision && a.workspace,
+                );
+                if (candidate) {
+                  s.revision = candidate.revision;
+                  s.workspace = candidate.workspace;
+                }
+                save();
+              },
+              perform: (department, id, input, root, readOnly, dependencies) =>
+                perform(
+                  department,
+                  id,
+                  input.prompt,
+                  root,
+                  input.extra,
+                  readOnly,
+                  { input, dependencies },
+                ),
+              checkNames: o.config.project.checks.map((c) => c.name),
+              check: async (name, revision, id) => {
+                const check = o.config.project.checks.find(
+                  (c) => c.name === name,
+                )!;
+                const scratch = await workspaces.create(
+                  s.snapshot!,
+                  id,
+                  revision,
+                );
+                let observed: ObservedCommand;
+                try {
+                  observed = await this.runObserved(
+                    sessionId,
+                    scratch,
+                    name,
+                    check.command,
+                    signal,
+                    { timeoutMs: check.timeoutMs, readOnly: true },
+                  );
+                } finally {
+                  await workspaces.discard(scratch);
+                }
+                const artifact = await o.artifacts.put(observed.log);
+                s.artifacts.push(artifact);
+                return {
+                  schemaVersion: 1,
+                  id: randomUUID(),
+                  identity: {
+                    candidate: revision,
+                    base: s.snapshot!.base,
+                    requirements: digest(s.plan!.criteria),
+                    profile: digest(o.config.project.checks),
+                    environment: o.sandbox.identity,
+                    toolVersion: VERSION,
+                    baseline: digest(s.baselineTests),
+                  },
+                  name,
+                  command: check.command,
+                  status: observed.status,
+                  exitCode: observed.exitCode,
+                  evidence: [artifact],
+                  logTail: logTail(observed.log),
+                };
+              },
+            });
+            s.workspace = integrated.workspace;
+            s.revision = integrated.revision;
+            s.preparedRound = round;
+            save();
+          } else if (round === 0 && !s.workspace && s.executionVersion === 2) {
+            const selected = o.config.departments[s.route.owner];
+            const integrator =
+              selected?.scope === "write" &&
+              selected.capabilities.includes("edit")
+                ? s.route.owner
+                : "dev";
+            const store = new DelegationTaskStore(
+              j,
+              sessionId,
+              s.id,
+              o.onEvent,
+            );
+            const integrated = await executeDelegation({
+              journal: j,
+              sessionId,
+              runId: s.id,
+              request,
+              plan: s.plan as DelegationPlan,
+              design: JSON.stringify(
+                Object.fromEntries(
+                  Object.entries(s.handoffs).filter(([id]) =>
+                    id.startsWith("design-"),
+                  ),
+                ),
+              ),
+              store,
+              workspaces,
+              snapshot: s.snapshot,
+              concurrency: Math.min(
+                o.config.limits.modifyingPerRepo,
+                o.config.limits.workers,
+                o.config.limits.implementationWorkers,
+              ),
+              signal,
+              parse: parseJson,
+              perform: (department, id, input, workspace, dependencies) =>
+                perform(
+                  department,
+                  id,
+                  input.prompt,
+                  workspace,
+                  input.extra,
+                  false,
+                  { input, dependencies },
+                ),
+              integrate: (commits, label) =>
+                integrateDelegation({
+                  journal: j,
+                  sessionId,
+                  runId: s.id,
+                  service: workspaces,
+                  snapshot: s.snapshot!,
+                  commits,
+                  label,
+                  signal,
+                  resolve: async (
+                    workspace,
+                    conflicts,
+                    id,
+                    integrationSignal,
+                  ) => {
+                    const output = await perform(
+                      integrator,
+                      `integration-repair-${id}`,
+                      `Resolve integration conflicts while preserving both contributions. Request: ${request}\nConflicts: ${JSON.stringify(conflicts)}`,
+                      workspace.path,
+                      workerContract,
+                      false,
+                      undefined,
+                      integrationSignal,
+                    );
+                    const report = workerReportSchema.parse(
+                      parseJson(output.text),
+                    );
+                    if (report.outcome !== "completed")
+                      throw new Error(
+                        `Integration repair ${report.outcome}: ${report.summary}`,
+                      );
+                  },
+                }),
+            });
+            s.workspace = integrated.workspace;
+            s.revision = integrated.revision;
+            save();
+          } else if (round === 0 && !s.workspace) {
             try {
-              const ordered = validateGraph(s.plan.tasks);
+              const ordered = validateGraph((s.plan as Plan).tasks);
               const commits = new Map<string, string>();
               await runGraph(
                 ordered,
@@ -932,13 +1448,12 @@ export class Controller {
                   `Integration conflict: ${error.conflicts.join(", ")}`,
                 ],
               });
-              if (round === 2)
-                throw new Error(
-                  `Repair limit reached. Human decision required: Integration conflict: ${error.conflicts.join(", ")}`,
-                );
               continue;
             }
-          } else if (round > 0) {
+          } else if (
+            round > 0 &&
+            !(s.executionVersion === 2 && s.preparedRound === round)
+          ) {
             if (round === 2)
               await perform(
                 "architect",
@@ -946,32 +1461,100 @@ export class Controller {
                 `Two unsuccessful attempts. Revise the approach.\n${request}\nFailures: ${JSON.stringify({ checks: s.checks, reviews: s.reviews })}`,
                 s.workspace!.path,
               );
-            const owners = [
-              ...new Set(s.plan!.tasks.map((task) => task.department)),
-            ];
-            for (const department of owners)
-              await perform(
+            const selected = o.config.departments[s.route.owner];
+            const integrator =
+              selected?.scope === "write" &&
+              selected.capabilities.includes("edit")
+                ? s.route.owner
+                : "dev";
+            const groups =
+              s.executionVersion === 2
+                ? repairGroups(
+                    new DelegationTaskStore(j, sessionId, s.id).list(),
+                    s.reviews,
+                    s.checks.some((c) => c.status !== "passed") ||
+                      !!s.conflicts?.length,
+                    integrator,
+                  )
+                : undefined;
+            const owners = groups
+              ? groups.map((group) => group.department)
+              : [...new Set(s.plan!.tasks.map((task) => task.department))];
+            for (const department of owners) {
+              const group = groups?.find(
+                (group) => group.department === department,
+              );
+              const repairInput = group
+                ? {
+                    assignments: group.assignments,
+                    allowedPaths: group.integration
+                      ? ["."]
+                      : [
+                          ...new Set(
+                            group.assignments.flatMap(
+                              (task) => task.allowedPaths,
+                            ),
+                          ),
+                        ],
+                    checks: group.integration
+                      ? s.checks.filter((check) => check.status !== "passed")
+                      : [],
+                    reviews: group.reviews,
+                    conflicts: group.integration ? (s.conflicts ?? []) : [],
+                    approach: s.handoffs.escalation,
+                  }
+                : {
+                    checks: s.checks,
+                    reviews: s.reviews,
+                    conflicts: s.conflicts ?? [],
+                    approach: s.handoffs.escalation,
+                  };
+              const output = await perform(
                 department,
                 `repair-${round}-${department}`,
-                `Repair the blocking findings without deleting independent acceptance checks.\n${request}\n${JSON.stringify({ checks: s.checks, reviews: s.reviews, conflicts: s.conflicts ?? [], approach: s.handoffs.escalation })}`,
+                `Repair the blocking findings without deleting independent acceptance checks.\n${request}\n${JSON.stringify(repairInput)}`,
                 s.workspace!.path,
-                "",
+                s.executionVersion === 2 ? workerContract : "",
                 false,
               );
+              if (s.executionVersion === 2) {
+                const report = workerReportSchema.parse(parseJson(output.text));
+                if (report.outcome !== "completed")
+                  throw new Error(
+                    `Repair ${report.outcome}: ${report.summary}`,
+                  );
+              }
+            }
           }
-          await perform(
-            "test",
-            `developer-tests-${round}`,
-            `Inspect developer tests for ${request}. Add meaningful regression tests if missing and run the configured checks: ${JSON.stringify(o.config.project.checks)}.`,
-            s.workspace!.path,
-            "",
-            false,
-          );
-          s.revision = await workspaces.commit(
-            s.workspace!,
-            `TFVN: candidate ${round + 1}`,
-          );
-          save();
+          if (
+            !s.custom &&
+            !(s.executionVersion === 2 && s.preparedRound === round)
+          ) {
+            await perform(
+              "test",
+              `developer-tests-${round}`,
+              `Inspect developer tests for ${request}. Add meaningful regression tests if missing and run the configured checks: ${JSON.stringify(o.config.project.checks)}.`,
+              s.workspace!.path,
+              "",
+              false,
+            );
+            s.revision = await workspaces.commit(
+              s.workspace!,
+              `TFVN: candidate ${round + 1}`,
+            );
+            if (s.executionVersion === 2) s.preparedRound = round;
+            save();
+          }
+          if (s.executionVersion === 2 || s.custom) {
+            await workspaces.assertClean(s.workspace!);
+            if (
+              (await git(s.workspace!.path, ["rev-parse", "HEAD"])).trim() !==
+              s.revision
+            )
+              throw new Error(
+                "Prepared candidate revision changed; reconciliation required",
+              );
+          }
           const changed = (
             await git(s.workspace!.path, [
               "diff",
@@ -1010,7 +1593,7 @@ export class Controller {
           }
           await ensureQa();
           const identity: EvidenceIdentity = {
-            candidate: s.revision,
+            candidate: s.revision!,
             base: s.snapshot.base,
             requirements: digest(s.plan.criteria),
             profile: digest({ checks: o.config.project.checks, qa: s.qaPlan }),
@@ -1018,11 +1601,38 @@ export class Controller {
             toolVersion: VERSION,
             baseline: digest(s.baselineTests ?? []),
           };
-          s.checks = [];
-          s.reviews = [];
+          if (s.custom && s.custom.verificationAttempt === s.custom.attempt) {
+            s.checks = s.checks.filter((check) =>
+              sameIdentity(check.identity, identity),
+            );
+            s.reviews = s.reviews.filter(
+              (review) =>
+                sameIdentity(review.identity, identity) &&
+                review.verdict !== "blocked",
+            );
+          } else {
+            s.checks = [];
+            s.reviews = [];
+            if (s.custom) s.custom.verificationAttempt = s.custom.attempt;
+          }
           save();
           for (const check of o.config.project.checks) {
             await readSteering();
+            if (
+              s.custom &&
+              s.checks.some(
+                (record) =>
+                  record.origin === "project" &&
+                  record.name === check.name &&
+                  record.status !== "unavailable",
+              )
+            )
+              continue;
+            if (s.custom)
+              s.checks = s.checks.filter(
+                (record) =>
+                  record.origin !== "project" || record.name !== check.name,
+              );
             this.emit(sessionId, "check.started", {
               name: check.name,
               command: check.command,
@@ -1052,6 +1662,7 @@ export class Controller {
               id: randomUUID(),
               identity,
               name: check.name,
+              ...(s.custom ? { origin: "project" as const } : {}),
               command: check.command,
               status: observed.status,
               exitCode: observed.exitCode,
@@ -1064,22 +1675,47 @@ export class Controller {
             save();
             this.emit(sessionId, "check.completed", record);
           }
-          const baselineRecord = await this.runBaseline(
-            sessionId,
-            workspaces,
-            s.snapshot!,
-            s.revision!,
-            s.baselineTests ?? [],
-            round,
-            identity,
-            signal,
-          );
-          s.checks.push(baselineRecord);
-          s.artifacts.push(...baselineRecord.evidence);
-          save();
-          this.emit(sessionId, "check.completed", baselineRecord);
+          if (
+            !s.custom ||
+            !s.checks.some(
+              (record) =>
+                record.origin === "baseline" && record.status !== "unavailable",
+            )
+          ) {
+            if (s.custom)
+              s.checks = s.checks.filter(
+                (record) => record.origin !== "baseline",
+              );
+            const baselineRecord = await this.runBaseline(
+              sessionId,
+              workspaces,
+              s.snapshot!,
+              s.revision!,
+              s.baselineTests ?? [],
+              round,
+              identity,
+              signal,
+            );
+            if (s.custom) baselineRecord.origin = "baseline";
+            s.checks.push(baselineRecord);
+            s.artifacts.push(...baselineRecord.evidence);
+            save();
+            this.emit(sessionId, "check.completed", baselineRecord);
+          }
           await workspaces.assertClean(s.workspace!);
-          if (s.qaPlan) {
+          if (
+            s.qaPlan &&
+            (!s.custom ||
+              !s.checks.some(
+                (record) =>
+                  record.origin === "independent-qa" &&
+                  record.status !== "unavailable",
+              ))
+          ) {
+            if (s.custom)
+              s.checks = s.checks.filter(
+                (record) => record.origin !== "independent-qa",
+              );
             const qaWorkspace = await workspaces.create(
               s.snapshot,
               "acceptance",
@@ -1113,6 +1749,7 @@ export class Controller {
               id: randomUUID(),
               identity,
               name: "independent-qa",
+              ...(s.custom ? { origin: "independent-qa" as const } : {}),
               command: s.qaPlan.command,
               status: observed.status,
               exitCode: observed.exitCode,
@@ -1130,7 +1767,13 @@ export class Controller {
             if (s.route.workflow !== "small") assessors.push("qa");
             if (s.route.workflow === "sensitive") assessors.push("security");
             for (const dept of assessors) {
-              const assessmentId = `${dept}-${round}-${digest(identity).slice(0, 16)}`;
+              if (
+                s.custom &&
+                s.reviews.some((review) => review.department === dept)
+              )
+                continue;
+              const generationKey = `${s.custom?.attempt}:${dept}:${digest(identity)}`;
+              const assessmentId = `${dept}-${round}-${digest(identity).slice(0, 16)}${s.custom ? `-attempt-${s.custom.attempt}-generation-${s.custom.reviewGenerations?.[generationKey] ?? 0}` : ""}`;
               let ws = s.tasks[assessmentId]?.workspace;
               if (!ws) {
                 ws = await workspaces.create(
@@ -1151,6 +1794,11 @@ export class Controller {
                 (text) => assessmentSchema.parse(parseJson(text)),
               );
               const assessment = assessed.value;
+              if (s.custom && assessment.verdict === "blocked") {
+                s.custom.reviewGenerations ??= {};
+                s.custom.reviewGenerations[generationKey] =
+                  (s.custom.reviewGenerations[generationKey] ?? 0) + 1;
+              }
               const verdict: ReviewVerdict = {
                 schemaVersion: 1,
                 id: randomUUID(),
@@ -1177,6 +1825,7 @@ export class Controller {
             o.config.project.checks.map((c) => c.name),
           );
           if (gate.ready) {
+            if (s.custom) delete s.custom.waitingReason;
             s.result = this.result(
               s,
               "completed",
@@ -1184,6 +1833,28 @@ export class Controller {
             );
             break;
           }
+          if (s.custom) {
+            if (
+              s.checks.some((check) => check.status === "unavailable") ||
+              s.reviews.some((review) => review.verdict === "blocked")
+            )
+              throw new Error(
+                "Final verification unavailable or blocked; restore infrastructure before resuming",
+              );
+            s.custom.finalRejected =
+              gate.blockers.join("; ") +
+              "\n" +
+              JSON.stringify({ checks: s.checks, reviews: s.reviews });
+            save();
+            continue;
+          }
+          if (
+            s.executionVersion === 2 &&
+            s.checks.some((check) => check.status === "unavailable")
+          )
+            throw new Error(
+              "Checks unavailable; restore infrastructure before resuming",
+            );
           this.emit(sessionId, "repair.required", {
             round: round + 1,
             blockers: gate.blockers,
@@ -1201,6 +1872,8 @@ export class Controller {
       if (!s.result) throw new Error("Workflow ended without a deliverable");
     } catch (e) {
       const cancelled = signal.aborted && signal.reason?.message !== "paused";
+      if (s.custom)
+        s.custom.waitingReason = String(e instanceof Error ? e.message : e);
       s.result = this.result(
         s,
         s.pendingMessages?.length
@@ -1383,6 +2056,99 @@ export class Controller {
     } finally {
       this.options.journal.release(key, owner);
     }
+  }
+  private async managePrompts(
+    session: string,
+    request: string,
+    signal?: AbortSignal,
+  ): Promise<TaskResult> {
+    const o = this.options;
+    if (o.placement === "cloud")
+      throw new Error("Prompt settings management is local");
+    const owner = randomUUID();
+    if (!o.journal.acquire(`session:${session}`, owner))
+      throw new Error("Session is already running");
+    let summary: string,
+      status: TaskResult["status"] = "completed";
+    try {
+      signal?.throwIfAborted();
+      const command = await executePromptCommand(
+        {
+          repository: o.repository,
+          config: o.config,
+          trustedPath: o.trustedConfigPath,
+        },
+        parsePromptArguments(request.trim().replace(/^\/prompt\s*/, "")),
+      );
+      if (command.config) o.config = command.config;
+      summary = command.text;
+      this.emit(session, `prompt.${command.action}`, command.payload);
+    } catch (error) {
+      summary = error instanceof Error ? error.message : String(error);
+      status = signal?.aborted ? "cancelled" : "blocked";
+    } finally {
+      o.journal.release(`session:${session}`, owner);
+    }
+    const result: TaskResult = {
+      schemaVersion: 1,
+      id: owner,
+      status,
+      summary,
+      artifacts: [],
+      checks: [],
+      reviews: [],
+      usage: { inputTokens: 0, outputTokens: 0, cost: 0 },
+      blockers: status === "completed" ? [] : [summary],
+    };
+    // Settings inspection must not become task context or replace a run's result.
+    this.emit(session, "prompt.completed", result);
+    return result;
+  }
+  private async manageSkills(
+    session: string,
+    request: string,
+    signal?: AbortSignal,
+  ): Promise<TaskResult> {
+    const o = this.options;
+    if (o.placement === "cloud")
+      throw new Error("Skill library management is local");
+    const owner = randomUUID();
+    if (!o.journal.acquire(`session:${session}`, owner, 180000))
+      throw new Error("Session is already running");
+    let summary: string,
+      status: TaskResult["status"] = "completed";
+    try {
+      const base = baseDepartments(o);
+      const library = controllerLibrary(o);
+      const command = await executeSkillCommand(
+        library,
+        base,
+        skillArguments(request.trim().replace(/^\/skill\s*/, "")),
+        o.repository,
+        signal,
+      );
+      o.config.departments = await library.registry(base);
+      summary = command.text;
+      this.emit(session, `skill.${command.action}`, command.payload);
+    } catch (error) {
+      summary = error instanceof Error ? error.message : String(error);
+      status = signal?.aborted ? "cancelled" : "blocked";
+    } finally {
+      o.journal.release(`session:${session}`, owner);
+    }
+    const result: TaskResult = {
+      schemaVersion: 1,
+      id: owner,
+      status,
+      summary,
+      artifacts: [],
+      checks: [],
+      reviews: [],
+      usage: { inputTokens: 0, outputTokens: 0, cost: 0 },
+      blockers: status === "completed" ? [] : [summary],
+    };
+    this.emit(session, "run.completed", result);
+    return result;
   }
   private async context(session: string): Promise<string> {
     const o = this.options,

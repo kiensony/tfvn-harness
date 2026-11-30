@@ -16,6 +16,13 @@ sandboxImage: tfvn-sandbox:dev
 allowedOrigins:
   - https://developers.openai.com
   - https://docs.python.org
+# Optional behavior guidance. Project prompts override individual personal entries.
+# prompts:
+#   master: |
+#     Be concise. State assumptions and cite relevant files.
+#   departments:
+#     dev: Follow existing conventions and keep changes focused.
+#     review: Lead with reproducible correctness issues.
 # cloud:
 #   url: https://your-tfvn-control-plane.example
 #   tokenEnv: TFVN_CLOUD_TOKEN

@@ -18,6 +18,7 @@ import { git } from "./workspace.js";
 import { runProcess } from "./process.js";
 import { type Sandbox } from "./sandbox.js";
 import { ExtensionRegistry } from "./extensions.js";
+import { skillPath, type SkillDefinition } from "./skills.js";
 export class ToolInputError extends Error {}
 export class PermissionPolicy {
   constructor(
@@ -35,6 +36,20 @@ export class PermissionPolicy {
 }
 const pathSchema = z.string().min(1).max(4096);
 const definitions = {
+  skill_read: {
+    capability: "read",
+    sideEffect: false,
+    description:
+      "Read a bundled UTF-8 file from an assigned skill. Returns content, offset, nextOffset and totalCharacters. Continue with offset=nextOffset until null. Offsets count UTF-16 code units; limit is at most 16000. This does not execute scripts.",
+    schema: z
+      .object({
+        skill: z.string().min(1),
+        path: pathSchema,
+        offset: z.number().int().nonnegative().optional(),
+        limit: z.number().int().positive().max(16000).optional(),
+      })
+      .strict(),
+  },
   files: {
     capability: "read",
     sideEffect: false,
@@ -147,6 +162,7 @@ export class ToolBroker {
       secretPaths?: string[];
       readOnly?: boolean;
       onCommand?: (data: unknown) => void;
+      skills?: SkillDefinition[];
     } = {},
     readonly extensions = new ExtensionRegistry(),
   ) {}
@@ -157,6 +173,7 @@ export class ToolBroker {
           capabilities.includes(d.capability) &&
           this.policy.grants.includes(d.capability) &&
           !this.policy.denied.includes(d.capability) &&
+          (name !== "skill_read" || !!this.options.skills?.length) &&
           (!names || names.includes(name)),
       )
       .map(([name, d]) => ({
@@ -260,6 +277,40 @@ export class ToolBroker {
     args: Record<string, any>,
     signal?: AbortSignal,
   ): Promise<unknown> {
+    if (name === "skill_read") {
+      try {
+        skillPath(args.path);
+      } catch {
+        throw new ToolInputError("Unsafe skill path");
+      }
+      const skill = this.options.skills?.find(
+        (skill) => skill.name === args.skill,
+      );
+      if (!skill)
+        throw new ToolInputError(`Unknown assigned skill: ${args.skill}`);
+      if (!Object.hasOwn(skill.files, args.path))
+        throw new ToolInputError(`Unknown skill file: ${args.path}`);
+      const text = skill.files[args.path]!;
+      const offset = args.offset ?? 0;
+      if (offset > text.length)
+        throw new ToolInputError("Skill file offset exceeds its length");
+      let end = Math.min(text.length, offset + (args.limit ?? 16000));
+      // Keep the complete page below the observation cap, including JSON escapes.
+      while (Buffer.byteLength(JSON.stringify(text.slice(offset, end))) > 24000)
+        end = offset + Math.floor((end - offset) / 2);
+      if (
+        end < text.length &&
+        /[\uD800-\uDBFF]/.test(text[end - 1] ?? "") &&
+        /[\uDC00-\uDFFF]/.test(text[end]!)
+      )
+        end += end - offset === 1 ? 1 : -1;
+      return {
+        content: text.slice(offset, end),
+        offset,
+        nextOffset: end < text.length ? end : null,
+        totalCharacters: text.length,
+      };
+    }
     if (name === "files") return this.paths();
     if (name === "search")
       return this.search(
